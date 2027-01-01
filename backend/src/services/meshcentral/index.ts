@@ -639,6 +639,78 @@ export class MeshCentralBridge {
     }
   }
 
+  public hasPendingMigrationQueue(): boolean {
+    try {
+      const pending = db
+        .prepare("SELECT 1 FROM mesh_migration_queue WHERE status IN ('pending_online', 'deploying') LIMIT 1")
+        .get();
+      return Boolean(pending);
+    } catch {
+      return false;
+    }
+  }
+
+  public syncDiscoveredOnlineStates(
+    agents: Array<{ nodeId: string; online?: boolean }>
+  ): { onlineCount: number; offlineCount: number; updatedCount: number } {
+    const discoveredMap = new Map<string, boolean>();
+    let onlineCount = 0;
+    let offlineCount = 0;
+    for (const a of agents || []) {
+      const nid = String(a?.nodeId || '').trim();
+      if (!nid) continue;
+      const isOn = Boolean(a.online);
+      discoveredMap.set(nid, isOn);
+      if (isOn) {
+        this.onlineMeshNodeIds.add(nid);
+        onlineCount += 1;
+      } else {
+        this.onlineMeshNodeIds.delete(nid);
+        offlineCount += 1;
+      }
+    }
+
+    let updatedCount = 0;
+    try {
+      const importedRows = db
+        .prepare(
+          `SELECT id, mesh_node_id, status
+           FROM devices
+           WHERE COALESCE(lifecycle_state, 'active') = 'active'
+             AND mesh_node_id IS NOT NULL AND TRIM(mesh_node_id) != ''
+             AND mesh_node_id NOT LIKE 'native-migrated-%'
+             AND COALESCE(companion_installed, 0) = 0`
+        )
+        .all() as Array<{ id: string; mesh_node_id: string; status: string }>;
+
+      const setOnline = db.prepare(
+        "UPDATE devices SET status = 'online', last_seen = CURRENT_TIMESTAMP WHERE id = ?"
+      );
+      const setOffline = db.prepare("UPDATE devices SET status = 'offline' WHERE id = ?");
+
+      for (const row of importedRows) {
+        const nid = String(row.mesh_node_id || '').trim();
+        const isOnline = discoveredMap.get(nid) === true;
+        if (!discoveredMap.has(nid)) {
+          this.onlineMeshNodeIds.delete(nid);
+        }
+        const nextStatus = isOnline ? 'online' : 'offline';
+        if (row.status !== nextStatus) {
+          if (isOnline) setOnline.run(row.id);
+          else setOffline.run(row.id);
+          updatedCount += 1;
+        }
+      }
+    } catch {
+      // Ignore transient DB errors during status sync
+    }
+
+    if (onlineCount > 0 && this.hasPendingMigrationQueue()) {
+      void this.processQueuedMigrations();
+    }
+    return { onlineCount, offlineCount, updatedCount };
+  }
+
   private async pollQueuedMigrationsTick(): Promise<void> {
     let pending: Array<{ device_id: string; mesh_node_id: string }> = [];
     try {
@@ -661,7 +733,7 @@ export class MeshCentralBridge {
       return;
     }
     if (!this.isConnected) {
-      if (!this.isConfigured) {
+      if (!this.isConfigured || !this.reconnectTimer) {
         this.checkConfig();
       }
       return;
@@ -705,6 +777,9 @@ export class MeshCentralBridge {
       );
       db.prepare('UPDATE devices SET companion_deploy_pending = 1 WHERE id = ?').run(params.deviceId);
     })();
+    if (process.env.NODE_ENV !== 'test' && !this.isConnected && !this.isConfigured) {
+      this.checkConfig();
+    }
     this.ensureMigrationQueueMonitor();
   }
 
@@ -720,6 +795,9 @@ export class MeshCentralBridge {
         ).run(deviceId);
         db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
       })();
+      if (!this.hasPendingMigrationQueue()) {
+        this.stopMigrationQueueMonitor();
+      }
     } catch {}
   }
 
@@ -762,6 +840,9 @@ export class MeshCentralBridge {
       db.prepare('UPDATE devices SET companion_deploy_pending = 0 WHERE id = ?').run(deviceId);
       changed = res.changes > 0;
     })();
+    if (!this.hasPendingMigrationQueue()) {
+      this.stopMigrationQueueMonitor();
+    }
     return changed;
   }
 

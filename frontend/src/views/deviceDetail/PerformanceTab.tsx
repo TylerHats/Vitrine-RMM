@@ -1,7 +1,7 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { RotateCw } from 'lucide-react';
 import type { Device, DeviceHardwareDetails, TelemetryHistoryResponse } from '../../types/index.js';
-import { TelemetryChartCard } from '../../components/TelemetryCharts.js';
+import { TelemetryChartCard, UptimeTimelineCard } from '../../components/TelemetryCharts.js';
 import type { TelemetryRange } from './types.js';
 import { formatFixed, formatUpper } from './helpers.js';
 
@@ -26,7 +26,7 @@ interface PerformanceTabProps {
   hardwareDetails?: DeviceHardwareDetails | null;
 }
 
-const TELEMETRY_RANGES: readonly TelemetryRange[] = ['1h', '6h', '24h', '7d', '30d'];
+const BASE_TELEMETRY_RANGES: readonly TelemetryRange[] = ['1h', '6h', '24h', '7d', '30d'];
 
 export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   device,
@@ -47,6 +47,7 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   liveNetTxMbps,
   hardwareDetails
 }) => {
+  const [selectedVolumeMount, setSelectedVolumeMount] = useState<string | null>(null);
   const safeRamTotal = Number(liveRamTotal ?? 0);
   const safeRam = Number(liveRam ?? 0);
   const safeDiskFree = Number(liveDiskFree ?? 0);
@@ -54,6 +55,49 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
   const safeNetRx = Number(liveNetRxMbps ?? 0);
   const safeNetTx = Number(liveNetTxMbps ?? 0);
   const volumes = hardwareDetails?.storage?.volumes || [];
+
+  const retentionDays = telemetryHistory?.retentionDays ?? 90;
+  const availableRanges: TelemetryRange[] = [...BASE_TELEMETRY_RANGES];
+  if (retentionDays >= 60 || telemetryRange === '90d') availableRanges.push('90d');
+  if (retentionDays >= 120 || telemetryRange === '180d') availableRanges.push('180d');
+  if (retentionDays >= 240 || telemetryRange === '360d') availableRanges.push('360d');
+
+  const selectedVol = selectedVolumeMount
+    ? volumes.find((v) => String(v.mount || '').toLowerCase() === selectedVolumeMount.toLowerCase()) ?? null
+    : null;
+
+  const storagePoints = (telemetryHistory?.points || []).flatMap((p) => {
+    if (selectedVolumeMount) {
+      const match = p.volumes?.find(
+        (v) => String(v.mount || '').toLowerCase() === selectedVolumeMount.toLowerCase()
+      );
+      if (!match) return [];
+      return [{ timestamp: p.recorded_at, primary: Number(match.usedPct ?? 0) }];
+    }
+    const pTotal = Number(p.disk_total_gb ?? 0);
+    const pFree = Number(p.disk_free_gb ?? 0);
+    const pPct = Number(p.disk_used_pct ?? 0);
+    return [
+      {
+        timestamp: p.recorded_at,
+        primary:
+          pPct > 0
+            ? pPct
+            : pTotal > 0
+              ? Number((((pTotal - pFree) / pTotal) * 100).toFixed(1))
+              : 0
+      }
+    ];
+  });
+
+  const selectedVolStats =
+    selectedVolumeMount && storagePoints.length > 0
+      ? {
+          current: storagePoints[storagePoints.length - 1].primary,
+          avg: storagePoints.reduce((acc, pt) => acc + pt.primary, 0) / storagePoints.length,
+          max: Math.max(...storagePoints.map((pt) => pt.primary))
+        }
+      : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
@@ -86,7 +130,7 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
           </span>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', flexWrap: 'wrap' }}>
-          {TELEMETRY_RANGES.map((r) => (
+          {availableRanges.map((r) => (
             <button
               key={r}
               type="button"
@@ -129,6 +173,14 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
           Loading telemetry history...
         </div>
       ) : (
+        <>
+          <UptimeTimelineCard
+            segments={telemetryHistory?.uptimeSegments || []}
+            uptimePct={telemetryHistory?.uptimePct ?? null}
+            windowStart={telemetryHistory?.windowStart}
+            windowEnd={telemetryHistory?.windowEnd}
+            range={telemetryRange}
+          />
         <div
           style={{
             display: 'grid',
@@ -141,6 +193,9 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             subtitle={`${device.cpu_model || 'Processor'} (${device.cpu_cores || 0} logical cores)`}
             unit="%"
             range={telemetryRange}
+            windowStart={telemetryHistory?.windowStart}
+            windowEnd={telemetryHistory?.windowEnd}
+            gapThresholdMs={telemetryHistory?.gapThresholdMs}
             primaryLabel="CPU %"
             primaryColor="var(--primary)"
             maxY={100}
@@ -159,6 +214,9 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             subtitle={`Installed RAM: ${safeRamTotal > 0 ? `${formatFixed(safeRamTotal, 1)} GB` : 'Unknown'}`}
             unit=" GB"
             range={telemetryRange}
+            windowStart={telemetryHistory?.windowStart}
+            windowEnd={telemetryHistory?.windowEnd}
+            gapThresholdMs={telemetryHistory?.gapThresholdMs}
             primaryLabel="RAM Used"
             primaryColor="var(--secondary)"
             maxY={Math.max(safeRamTotal || 1, 1)}
@@ -181,39 +239,62 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
             <TelemetryChartCard
-              title="Storage Utilization"
+              title={
+                selectedVol
+                  ? `Storage Utilization — ${selectedVol.mount || '/'}${selectedVol.label ? ` (${selectedVol.label})` : ''}`
+                  : 'Storage Utilization'
+              }
               subtitle={
-                volumes.length > 1
-                  ? `${volumes.length} volumes • ${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
-                  : `${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
+                selectedVol
+                  ? `${formatFixed(Number(selectedVol.freeGb ?? 0), 1)} GB free of ${formatFixed(Number(selectedVol.totalGb ?? 0), 1)} GB`
+                  : volumes.length > 1
+                    ? `${volumes.length} volumes • ${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
+                    : `${formatFixed(safeDiskFree, 0)} GB free of ${formatFixed(safeDiskTotal, 0)} GB total`
               }
               unit="%"
               range={telemetryRange}
-              primaryLabel="Aggregate Disk Used %"
+              windowStart={telemetryHistory?.windowStart}
+              windowEnd={telemetryHistory?.windowEnd}
+              gapThresholdMs={telemetryHistory?.gapThresholdMs}
+              primaryLabel={selectedVol ? `${selectedVol.mount || '/'} Used %` : 'Aggregate Disk Used %'}
               primaryColor="var(--accent-warning)"
               maxY={100}
-              points={(telemetryHistory?.points || []).map((p) => {
-                const pTotal = Number(p.disk_total_gb ?? 0);
-                const pFree = Number(p.disk_free_gb ?? 0);
-                const pPct = Number(p.disk_used_pct ?? 0);
-                return {
-                  timestamp: p.recorded_at,
-                  primary:
-                    pPct > 0
-                      ? pPct
-                      : pTotal > 0
-                        ? Number((((pTotal - pFree) / pTotal) * 100).toFixed(1))
-                        : 0
-                };
-              })}
-              currentText={`${formatFixed(
-                telemetryHistory?.summary?.diskUsedPct?.current ??
-                  (safeDiskTotal > 0 ? ((safeDiskTotal - safeDiskFree) / safeDiskTotal) * 100 : 0),
-                1
-              )}%`}
-              avgText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.avg, 1)}%`}
-              peakText={`${formatFixed(telemetryHistory?.summary?.diskUsedPct?.max, 1)}%`}
-              emptyMessage="No disk utilization history recorded yet."
+              points={storagePoints}
+              currentText={
+                selectedVol
+                  ? `${formatFixed(
+                      selectedVol.usedPct != null
+                        ? Number(selectedVol.usedPct)
+                        : Number(selectedVol.totalGb ?? 0) > 0
+                          ? ((Number(selectedVol.totalGb ?? 0) - Number(selectedVol.freeGb ?? 0)) / Number(selectedVol.totalGb ?? 0)) * 100
+                          : 0,
+                      1
+                    )}%`
+                  : `${formatFixed(
+                      telemetryHistory?.summary?.diskUsedPct?.current ??
+                        (safeDiskTotal > 0 ? ((safeDiskTotal - safeDiskFree) / safeDiskTotal) * 100 : 0),
+                      1
+                    )}%`
+              }
+              avgText={
+                selectedVol
+                  ? selectedVolStats
+                    ? `${formatFixed(selectedVolStats.avg, 1)}%`
+                    : '—'
+                  : `${formatFixed(telemetryHistory?.summary?.diskUsedPct?.avg, 1)}%`
+              }
+              peakText={
+                selectedVol
+                  ? selectedVolStats
+                    ? `${formatFixed(selectedVolStats.max, 1)}%`
+                    : '—'
+                  : `${formatFixed(telemetryHistory?.summary?.diskUsedPct?.max, 1)}%`
+              }
+              emptyMessage={
+                selectedVol
+                  ? 'Per-volume history begins recording on the next telemetry sample or Sample Now.'
+                  : 'No disk utilization history recorded yet.'
+              }
             />
             {volumes.length > 0 && (
               <div
@@ -227,14 +308,33 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
               >
                 <div
                   style={{
-                    fontSize: '0.72rem',
-                    fontWeight: 600,
-                    textTransform: 'uppercase',
-                    letterSpacing: '0.04em',
-                    color: 'var(--text-dim)'
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: '0.5rem'
                   }}
                 >
-                  Per-Volume Storage Utilization ({volumes.length})
+                  <div
+                    style={{
+                      fontSize: '0.72rem',
+                      fontWeight: 600,
+                      textTransform: 'uppercase',
+                      letterSpacing: '0.04em',
+                      color: 'var(--text-dim)'
+                    }}
+                  >
+                    Per-Volume Storage Utilization ({volumes.length})
+                  </div>
+                  {selectedVolumeMount && (
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{ fontSize: '0.68rem', padding: '0.14rem 0.45rem' }}
+                      onClick={() => setSelectedVolumeMount(null)}
+                    >
+                      All Volumes
+                    </button>
+                  )}
                 </div>
                 {volumes.map((vol, idx) => {
                   const total = Number(vol.totalGb ?? 0);
@@ -249,8 +349,33 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
                   const blStatus = String(vol.bitlockerStatus || '').trim();
                   const isEncrypted =
                     blStatus.toLowerCase().includes('encrypted') && !blStatus.toLowerCase().includes('not');
+                  const mountKey = String(vol.mount || '/');
+                  const isSelected = Boolean(
+                    selectedVolumeMount && selectedVolumeMount.toLowerCase() === mountKey.toLowerCase()
+                  );
                   return (
-                    <div key={`${vol.mount || 'vol'}-${idx}`} style={{ fontSize: '0.76rem' }}>
+                    <div
+                      key={`${mountKey}-${idx}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => setSelectedVolumeMount(isSelected ? null : mountKey)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          setSelectedVolumeMount(isSelected ? null : mountKey);
+                        }
+                      }}
+                      title={isSelected ? 'Showing this volume above — click to return to all volumes' : 'Click to view historical utilization for this volume'}
+                      style={{
+                        fontSize: '0.76rem',
+                        cursor: 'pointer',
+                        padding: '0.35rem 0.48rem',
+                        borderRadius: '6px',
+                        border: isSelected ? '1px solid rgba(251, 191, 36, 0.5)' : '1px solid transparent',
+                        background: isSelected ? 'rgba(251, 191, 36, 0.08)' : 'transparent',
+                        transition: 'background 0.15s ease, border-color 0.15s ease'
+                      }}
+                    >
                       <div
                         style={{
                           display: 'flex',
@@ -309,6 +434,9 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             subtitle={`Primary NIC: ${device.ip_address || 'Unknown IP'} • MAC: ${device.mac_address || 'Unknown'}`}
             unit=" Mbps"
             range={telemetryRange}
+            windowStart={telemetryHistory?.windowStart}
+            windowEnd={telemetryHistory?.windowEnd}
+            gapThresholdMs={telemetryHistory?.gapThresholdMs}
             primaryLabel="Download (Rx)"
             primaryColor="var(--accent-success)"
             secondaryLabel="Upload (Tx)"
@@ -325,6 +453,7 @@ export const PerformanceTab: React.FC<PerformanceTabProps> = ({
             emptyMessage="No network throughput samples recorded yet."
           />
         </div>
+        </>
       )}
     </div>
   );

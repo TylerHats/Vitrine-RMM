@@ -11,6 +11,7 @@ import {
 } from '../services/api.js';
 import { isSuperAdmin } from '../utils/permissions.js';
 import { MfaChallengeModal } from '../components/MfaChallengeModal.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 
 export const AuditExplorerView: React.FC = () => {
   const [logs, setLogs] = useState<AuditLogRecord[]>([]);
@@ -27,6 +28,16 @@ export const AuditExplorerView: React.FC = () => {
   const [anchorNotice, setAnchorNotice] = useState<string | null>(null);
   const [anchorNoticeIsError, setAnchorNoticeIsError] = useState(false);
   const [showAnchorMfa, setShowAnchorMfa] = useState(false);
+  const logSort = useTableSort<'timestamp' | 'actor' | 'action' | 'endpoint' | 'details'>();
+  const sortedLogs = logSort.sortItems(logs, (row, key) => {
+    switch (key) {
+      case 'timestamp': return new Date(row.timestamp).getTime() || 0;
+      case 'actor': return row.username || '';
+      case 'action': return row.action || '';
+      case 'endpoint': return row.hostname || row.device_id || 'System';
+      case 'details': return row.details || '';
+    }
+  });
 
   const runVerifyChain = useCallback(async () => {
     setVerifying(true);
@@ -296,15 +307,15 @@ export const AuditExplorerView: React.FC = () => {
           <table className="glass-table">
             <thead>
               <tr>
-                <th>Timestamp</th>
-                <th>Actor</th>
-                <th>Action</th>
-                <th>Endpoint</th>
-                <th>Audit Trail Details</th>
+                <SortableTh label="Timestamp" columnKey="timestamp" activeKey={logSort.sortKey} direction={logSort.sortDir} onSort={logSort.toggleSort} />
+                <SortableTh label="Actor" columnKey="actor" activeKey={logSort.sortKey} direction={logSort.sortDir} onSort={logSort.toggleSort} />
+                <SortableTh label="Action" columnKey="action" activeKey={logSort.sortKey} direction={logSort.sortDir} onSort={logSort.toggleSort} />
+                <SortableTh label="Endpoint" columnKey="endpoint" activeKey={logSort.sortKey} direction={logSort.sortDir} onSort={logSort.toggleSort} />
+                <SortableTh label="Audit Trail Details" columnKey="details" activeKey={logSort.sortKey} direction={logSort.sortDir} onSort={logSort.toggleSort} />
               </tr>
             </thead>
             <tbody>
-              {logs.length === 0 ? (
+              {sortedLogs.length === 0 ? (
                 <tr>
                   <td colSpan={5} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
                     <ScrollText size={24} style={{ opacity: 0.4, marginBottom: '0.4rem' }} />
@@ -312,7 +323,7 @@ export const AuditExplorerView: React.FC = () => {
                   </td>
                 </tr>
               ) : (
-                logs.map((row) => (
+                sortedLogs.map((row) => (
                   <tr key={row.id}>
                     <td style={{ whiteSpace: 'nowrap', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
                       {new Date(row.timestamp).toLocaleString()}

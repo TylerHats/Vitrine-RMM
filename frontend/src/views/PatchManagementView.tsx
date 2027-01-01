@@ -17,6 +17,7 @@ import {
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { FloatingToastStack } from '../components/FloatingToastStack.js';
 import { usePersistedTab } from '../utils/uiPersistence.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 
 const PATCH_TABS = ['patches', 'catalog', 'blacklist', 'oem'] as const;
 import {
@@ -119,6 +120,10 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
     variant: 'danger' | 'warning';
     onConfirm: () => Promise<void>;
   } | null>(null);
+  const patchSort = useTableSort<'host' | 'title' | 'kb' | 'cvss' | 'category' | 'severity' | 'status'>();
+  const pkgSort = useTableSort<'name' | 'os' | 'identifier' | 'version'>();
+  const blSort = useTableSort<'kb' | 'scope' | 'reason' | 'createdBy'>();
+  const oemSort = useTableSort<'id' | 'title' | 'category' | 'urgency' | 'version' | 'reboot'>();
   const [confirmLoading, setConfirmLoading] = useState(false);
   const actionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
@@ -577,18 +582,28 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               <table className="glass-table">
                 <thead>
                   <tr>
-                    <th>Target Host</th>
-                    <th>Update Title / Package</th>
-                    <th>KB / Version</th>
-                    <th>CVE / CVSS Score</th>
-                    <th>Category</th>
-                    <th>Severity</th>
-                    <th>Approval Status</th>
+                    <SortableTh label="Target Host" columnKey="host" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="Update Title / Package" columnKey="title" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="KB / Version" columnKey="kb" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="CVE / CVSS Score" columnKey="cvss" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="Category" columnKey="category" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="Severity" columnKey="severity" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
+                    <SortableTh label="Approval Status" columnKey="status" activeKey={patchSort.sortKey} direction={patchSort.sortDir} onSort={patchSort.toggleSort} />
                     <th style={{ textAlign: 'right' }}>Actions</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredPatches.map((p) => (
+                  {patchSort.sortItems(filteredPatches, (p, key) => {
+                    switch (key) {
+                      case 'host': return p.hostname || p.device_id || '';
+                      case 'title': return p.title || '';
+                      case 'kb': return p.kb_id || '';
+                      case 'cvss': return Number(p.cvss_score ?? 0);
+                      case 'category': return p.category || '';
+                      case 'severity': return p.severity || '';
+                      case 'status': return p.status || '';
+                    }
+                  }).map((p) => (
                     <tr key={p.id}>
                       <td><strong>{p.hostname || p.device_id || 'Managed Endpoint'}</strong></td>
                       <td>{p.title}</td>
@@ -754,16 +769,23 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               <table className="glass-table">
                 <thead>
                   <tr>
-                    <th>Application</th>
-                    <th>OS / Manager</th>
-                    <th>Package ID / URL</th>
-                    <th>Version</th>
+                    <SortableTh label="Application" columnKey="name" activeKey={pkgSort.sortKey} direction={pkgSort.sortDir} onSort={pkgSort.toggleSort} />
+                    <SortableTh label="OS / Manager" columnKey="os" activeKey={pkgSort.sortKey} direction={pkgSort.sortDir} onSort={pkgSort.toggleSort} />
+                    <SortableTh label="Package ID / URL" columnKey="identifier" activeKey={pkgSort.sortKey} direction={pkgSort.sortDir} onSort={pkgSort.toggleSort} />
+                    <SortableTh label="Version" columnKey="version" activeKey={pkgSort.sortKey} direction={pkgSort.sortDir} onSort={pkgSort.toggleSort} />
                     <th>Silent Flags</th>
                     <th style={{ textAlign: 'right' }}>Deploy</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {packages.map((pkg) => (
+                  {pkgSort.sortItems(packages, (pkg, key) => {
+                    switch (key) {
+                      case 'name': return pkg.name || '';
+                      case 'os': return `${pkg.os_type || pkg.platform || ''} ${pkg.package_manager || pkg.package_type || ''}`;
+                      case 'identifier': return pkg.package_identifier || '';
+                      case 'version': return pkg.version || '';
+                    }
+                  }).map((pkg) => (
                     <tr key={pkg.id}>
                       <td>
                         <strong>{pkg.name}</strong>
@@ -919,15 +941,22 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               <table className="glass-table">
                 <thead>
                   <tr>
-                    <th>Blocked KB / Package</th>
-                    <th>Scope</th>
-                    <th>Reason</th>
-                    <th>Created By</th>
+                    <SortableTh label="Blocked KB / Package" columnKey="kb" activeKey={blSort.sortKey} direction={blSort.sortDir} onSort={blSort.toggleSort} />
+                    <SortableTh label="Scope" columnKey="scope" activeKey={blSort.sortKey} direction={blSort.sortDir} onSort={blSort.toggleSort} />
+                    <SortableTh label="Reason" columnKey="reason" activeKey={blSort.sortKey} direction={blSort.sortDir} onSort={blSort.toggleSort} />
+                    <SortableTh label="Created By" columnKey="createdBy" activeKey={blSort.sortKey} direction={blSort.sortDir} onSort={blSort.toggleSort} />
                     <th style={{ textAlign: 'right' }}>Action</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {blacklist.map((b) => (
+                  {blSort.sortItems(blacklist, (b, key) => {
+                    switch (key) {
+                      case 'kb': return b.kb_or_pkg_id || b.kb_id || '';
+                      case 'scope': return b.tenant_id ? tenants.find((t) => t.id === b.tenant_id)?.name || b.tenant_id : 'Global Fleet';
+                      case 'reason': return b.reason || '';
+                      case 'createdBy': return b.created_by || '';
+                    }
+                  }).map((b) => (
                     <tr key={b.id}>
                       <td><code>{b.kb_or_pkg_id || b.kb_id}</code></td>
                       <td>{b.tenant_id ? tenants.find((t) => t.id === b.tenant_id)?.name || b.tenant_id : 'Global Fleet'}</td>
@@ -1099,16 +1128,25 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               <thead>
                 <tr>
                   <th style={{ width: '36px' }}>Sel</th>
-                  <th>Release ID</th>
-                  <th>Driver / Firmware Package</th>
-                  <th>Category</th>
-                  <th>Urgency</th>
-                  <th>Version</th>
-                  <th>Reboot</th>
+                  <SortableTh label="Release ID" columnKey="id" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
+                  <SortableTh label="Driver / Firmware Package" columnKey="title" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
+                  <SortableTh label="Category" columnKey="category" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
+                  <SortableTh label="Urgency" columnKey="urgency" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
+                  <SortableTh label="Version" columnKey="version" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
+                  <SortableTh label="Reboot" columnKey="reboot" activeKey={oemSort.sortKey} direction={oemSort.sortDir} onSort={oemSort.toggleSort} />
                 </tr>
               </thead>
               <tbody>
-                {(Array.isArray(oemScanRes?.updates) ? oemScanRes.updates : []).map((u) => {
+                {oemSort.sortItems(Array.isArray(oemScanRes?.updates) ? oemScanRes.updates : [], (u, key) => {
+                  switch (key) {
+                    case 'id': return u.id || '';
+                    case 'title': return u.name || '';
+                    case 'category': return u.category || '';
+                    case 'urgency': return u.urgency || '';
+                    case 'version': return u.version || '';
+                    case 'reboot': return Boolean(u.rebootRequired);
+                  }
+                }).map((u) => {
                   const checked = oemSelectedIds.includes(u.id);
                   return (
                     <tr key={u.id}>

@@ -4821,7 +4821,10 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
                       }
                     }
                   } else if (mtype == "media_stop" || mtype == "media_input" ||
+                             mtype == "media_clipboard" ||
+                             mtype == "media_clipboard_pull" ||
                              mtype == "ghost_launch" ||
+                             mtype == "ghost_clear" ||
                              mtype == "ghost_focus_window" ||
                              mtype == "ghost_close_window" ||
                              mtype == "send_sas" ||

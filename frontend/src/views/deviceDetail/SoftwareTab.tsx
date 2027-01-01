@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { RotateCw, ShieldCheck, Trash2 } from 'lucide-react';
 import type { Device, DeviceCveStatus, SoftwareItem } from '../../types/index.js';
 import { formatFixed } from './helpers.js';
+import { SortableTh, useTableSort } from '../../utils/tableSort.js';
 
 interface SoftwareTabProps {
   deviceStatus: Device['status'];
@@ -77,6 +78,16 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
   onRequestUninstallSoftware
 }) => {
   const [expandedSoftId, setExpandedSoftId] = useState<string | null>(null);
+  const softSort = useTableSort<'name' | 'publisher' | 'version' | 'cves' | 'autopatch'>();
+  const sortedSoftwareItems = softSort.sortItems(softwareItems, (s, key) => {
+    switch (key) {
+      case 'name': return s.name || '';
+      case 'publisher': return s.publisher || '';
+      case 'version': return s.version || '';
+      case 'cves': return Number(s.cve_count ?? 0);
+      case 'autopatch': return Boolean(s.auto_patchable && s.update_provider);
+    }
+  });
   const isChecked = (s: SoftwareItem) => s.cve_check_status === 'checked';
   const vulnerableCount = softwareItems.filter((s) => isChecked(s) && Number(s.cve_count ?? 0) > 0).length;
   const highCveCount = softwareItems.filter((s) => isChecked(s) && Number(s.highest_cvss ?? 0) >= 7.0).length;
@@ -180,23 +191,23 @@ export const SoftwareTab: React.FC<SoftwareTabProps> = ({
           <table className="glass-table">
             <thead>
               <tr>
-                <th>Application</th>
-                <th>Publisher</th>
-                <th>Installed Version</th>
-                <th>Known CVEs</th>
-                <th>Auto-Patchable</th>
+                <SortableTh label="Application" columnKey="name" activeKey={softSort.sortKey} direction={softSort.sortDir} onSort={softSort.toggleSort} />
+                <SortableTh label="Publisher" columnKey="publisher" activeKey={softSort.sortKey} direction={softSort.sortDir} onSort={softSort.toggleSort} />
+                <SortableTh label="Installed Version" columnKey="version" activeKey={softSort.sortKey} direction={softSort.sortDir} onSort={softSort.toggleSort} />
+                <SortableTh label="Known CVEs" columnKey="cves" activeKey={softSort.sortKey} direction={softSort.sortDir} onSort={softSort.toggleSort} />
+                <SortableTh label="Auto-Patchable" columnKey="autopatch" activeKey={softSort.sortKey} direction={softSort.sortDir} onSort={softSort.toggleSort} />
                 <th>Action</th>
               </tr>
             </thead>
             <tbody>
-              {softwareItems.length === 0 ? (
+              {sortedSoftwareItems.length === 0 ? (
                 <tr>
                   <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
                     No software inventory collected yet.
                   </td>
                 </tr>
               ) : (
-                softwareItems.map((soft) => {
+                sortedSoftwareItems.map((soft) => {
                   const cvss = Number(soft.highest_cvss ?? 0);
                   const hasHighCve = cvss >= 7.0;
                   const kevCount = Number(soft.kev_count ?? 0);

@@ -1,5 +1,6 @@
 import React, { useState, useId } from 'react';
 import { Activity } from 'lucide-react';
+import type { TelemetryUptimeSegment } from '../types/index.js';
 
 export interface TelemetryChartPoint {
   timestamp: string;
@@ -11,7 +12,10 @@ interface TelemetryChartCardProps {
   title: string;
   subtitle?: string;
   unit: string;
-  range?: '1h' | '6h' | '24h' | '7d' | '30d' | string;
+  range?: '1h' | '6h' | '24h' | '7d' | '30d' | '90d' | '180d' | '360d' | string;
+  windowStart?: string;
+  windowEnd?: string;
+  gapThresholdMs?: number;
   points: TelemetryChartPoint[];
   primaryLabel: string;
   primaryColor: string;
@@ -37,7 +41,10 @@ function formatAxisTime(iso: string, range?: string, spanMs = 0, crossDay = fals
   if (!iso) return '';
   const d = parseTelemetryDate(iso);
   if (!d) return iso.slice(11, 16);
-  if (range === '30d' || spanMs > 10 * 86400_000) {
+  if (range === '180d' || range === '360d' || spanMs > 120 * 86400_000) {
+    return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' });
+  }
+  if (range === '30d' || range === '90d' || spanMs > 10 * 86400_000) {
     return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
   }
   if (range === '7d' || spanMs > 28 * 3600_000 || crossDay) {
@@ -46,11 +53,25 @@ function formatAxisTime(iso: string, range?: string, spanMs = 0, crossDay = fals
   return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function formatDurationMs(ms: number): string {
+  const totalSec = Math.max(0, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const days = Math.floor(totalSec / 86400);
+  const hrs = Math.floor((totalSec % 86400) / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  if (days > 0) return hrs > 0 ? `${days}d ${hrs}h ${mins}m` : `${days}d ${mins}m`;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m`;
+}
+
 export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
   title,
   subtitle,
   unit,
   range,
+  windowStart,
+  windowEnd,
+  gapThresholdMs,
   points,
   primaryLabel,
   primaryColor,
@@ -77,11 +98,25 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
   const plotW = svgWidth - padLeft - padRight;
   const plotH = svgHeight - padTop - padBottom;
 
+  const winStartDate = windowStart ? parseTelemetryDate(windowStart) : null;
+  const winEndDate = windowEnd ? parseTelemetryDate(windowEnd) : null;
   const firstDate = points.length > 0 ? parseTelemetryDate(points[0].timestamp) : null;
-  const lastDate = points.length > 1 ? parseTelemetryDate(points[points.length - 1].timestamp) : null;
-  const spanMs = firstDate && lastDate ? Math.max(0, lastDate.getTime() - firstDate.getTime()) : 0;
+  const lastDate = points.length > 1 ? parseTelemetryDate(points[points.length - 1].timestamp) : firstDate;
+  const domainStartMs =
+    winStartDate && winEndDate && winEndDate.getTime() > winStartDate.getTime()
+      ? winStartDate.getTime()
+      : firstDate
+        ? firstDate.getTime()
+        : 0;
+  const domainEndMs =
+    winStartDate && winEndDate && winEndDate.getTime() > winStartDate.getTime()
+      ? winEndDate.getTime()
+      : lastDate
+        ? lastDate.getTime()
+        : domainStartMs;
+  const spanMs = Math.max(0, domainEndMs - domainStartMs);
   const crossDay =
-    Boolean(firstDate && lastDate) && firstDate!.toLocaleDateString() !== lastDate!.toLocaleDateString();
+    spanMs > 0 && new Date(domainStartMs).toLocaleDateString() !== new Date(domainEndMs).toLocaleDateString();
 
   const hasSecondary = Boolean(secondaryLabel && secondaryColor);
   const allVals: number[] = [];
@@ -108,7 +143,22 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
 
   const fmtVal = (v: number) => (formatValue ? formatValue(v) : `${v.toFixed(v >= 10 ? 1 : 2)}${unit}`);
 
+  const pointTimestamps = points.map((p) => parseTelemetryDate(p.timestamp)?.getTime() ?? NaN);
+  const effectiveGapMs =
+    gapThresholdMs && gapThresholdMs > 0
+      ? gapThresholdMs
+      : range === '360d' || range === '180d' || range === '90d' || range === '30d'
+        ? Math.max(6 * 3600_000, spanMs / 80)
+        : range === '7d'
+          ? 30 * 60_000
+          : 15 * 60_000;
+
   const toX = (idx: number) => {
+    const ts = pointTimestamps[idx];
+    if (spanMs > 0 && Number.isFinite(ts)) {
+      const clamped = Math.min(domainEndMs, Math.max(domainStartMs, ts));
+      return padLeft + ((clamped - domainStartMs) / spanMs) * plotW;
+    }
     if (points.length <= 1) return padLeft + plotW / 2;
     return padLeft + (idx / (points.length - 1)) * plotW;
   };
@@ -117,26 +167,40 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
     return padTop + plotH - ((clamped - yFloor) / ySpan) * plotH;
   };
 
-  const primaryCoords = points.map((p, i) => ({ x: toX(i), y: toY(p.primary) }));
-  const primaryLinePath =
-    primaryCoords.length === 0
-      ? ''
-      : primaryCoords.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ');
-  const primaryAreaPath =
-    primaryCoords.length >= 2
-      ? `${primaryLinePath} L ${primaryCoords[primaryCoords.length - 1].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} L ${primaryCoords[0].x.toFixed(1)} ${(padTop + plotH).toFixed(1)} Z`
-      : '';
-
+  const primaryCoords = points.map((p, i) => ({ x: toX(i), y: toY(p.primary), ts: pointTimestamps[i] }));
   const secondaryCoords = hasSecondary
-    ? points.map((p, i) => ({ x: toX(i), y: toY(p.secondary ?? 0) }))
+    ? points.map((p, i) => ({ x: toX(i), y: toY(p.secondary ?? 0), ts: pointTimestamps[i] }))
     : [];
-  const secondaryLinePath =
-    secondaryCoords.length === 0
-      ? ''
-      : secondaryCoords.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`).join(' ');
+
+  // Split paths across offline gaps (> effectiveGapMs) so downtime renders blank instead of extrapolating
+  const buildSegments = (coords: Array<{ x: number; y: number; ts: number }>) => {
+    const segs: Array<Array<{ x: number; y: number; ts: number }>> = [];
+    for (let i = 0; i < coords.length; i++) {
+      const cur = coords[i];
+      const prevSeg = segs[segs.length - 1];
+      if (!prevSeg) {
+        segs.push([cur]);
+        continue;
+      }
+      const prev = prevSeg[prevSeg.length - 1];
+      if (Number.isFinite(cur.ts) && Number.isFinite(prev.ts) && cur.ts - prev.ts > effectiveGapMs) {
+        segs.push([cur]);
+      } else {
+        prevSeg.push(cur);
+      }
+    }
+    return segs;
+  };
+
+  const primarySegments = buildSegments(primaryCoords);
+  const secondarySegments = hasSecondary ? buildSegments(secondaryCoords) : [];
 
   const hoveredPoint = hoverIdx != null && hoverIdx >= 0 && hoverIdx < points.length ? points[hoverIdx] : null;
   const gridTicks = [0, 0.25, 0.5, 0.75, 1];
+  const baseLineY = (padTop + plotH).toFixed(1);
+  const axisStartIso = spanMs > 0 ? new Date(domainStartMs).toISOString() : points[0]?.timestamp || '';
+  const axisMidIso = spanMs > 0 ? new Date(domainStartMs + spanMs / 2).toISOString() : '';
+  const axisEndIso = spanMs > 0 ? new Date(domainEndMs).toISOString() : points[points.length - 1]?.timestamp || '';
 
   return (
     <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', padding: '1.15rem 1.25rem' }}>
@@ -199,6 +263,23 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
                 return;
               }
               const clamped = Math.min(padLeft + plotW, Math.max(padLeft, relX));
+              if (spanMs > 0) {
+                const ratio = (clamped - padLeft) / Math.max(1, plotW);
+                const hoverMs = domainStartMs + ratio * spanMs;
+                let bestIdx = -1;
+                let bestDiff = Infinity;
+                for (let i = 0; i < pointTimestamps.length; i++) {
+                  const ts = pointTimestamps[i];
+                  if (!Number.isFinite(ts)) continue;
+                  const diff = Math.abs(ts - hoverMs);
+                  if (diff < bestDiff) {
+                    bestDiff = diff;
+                    bestIdx = i;
+                  }
+                }
+                setHoverIdx(bestIdx >= 0 && bestDiff <= Math.max(effectiveGapMs * 0.65, spanMs * 0.04) ? bestIdx : null);
+                return;
+              }
               const ratio = (clamped - padLeft) / Math.max(1, plotW);
               const idx = Math.round(ratio * (points.length - 1));
               setHoverIdx(Math.min(points.length - 1, Math.max(0, idx)));
@@ -239,39 +320,55 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
               );
             })}
 
-            {primaryAreaPath && <path d={primaryAreaPath} fill={`url(#area-${gradId})`} />}
-            {primaryLinePath && (
-              <path
-                d={primaryLinePath}
-                fill="none"
-                stroke={primaryColor}
-                strokeWidth="2.2"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              />
-            )}
-            {secondaryLinePath && (
-              <path
-                d={secondaryLinePath}
-                fill="none"
-                stroke={secondaryColor}
-                strokeWidth="2"
-                strokeDasharray="4 2"
-                strokeLinecap="round"
-              />
-            )}
-
-            {points.length === 1 && primaryCoords[0] && (
-              <circle cx={primaryCoords[0].x} cy={primaryCoords[0].y} r="4.5" fill={primaryColor} />
-            )}
+            {primarySegments.map((seg, sIdx) => {
+              if (seg.length === 1) {
+                return <circle key={`p-dot-${sIdx}`} cx={seg[0].x} cy={seg[0].y} r="3.5" fill={primaryColor} />;
+              }
+              const linePath = seg
+                .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+                .join(' ');
+              const areaPath = `${linePath} L ${seg[seg.length - 1].x.toFixed(1)} ${baseLineY} L ${seg[0].x.toFixed(1)} ${baseLineY} Z`;
+              return (
+                <g key={`p-seg-${sIdx}`}>
+                  <path d={areaPath} fill={`url(#area-${gradId})`} />
+                  <path
+                    d={linePath}
+                    fill="none"
+                    stroke={primaryColor}
+                    strokeWidth="2.2"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                  />
+                </g>
+              );
+            })}
+            {secondarySegments.map((seg, sIdx) => {
+              if (seg.length === 1) {
+                return <circle key={`s-dot-${sIdx}`} cx={seg[0].x} cy={seg[0].y} r="3" fill={secondaryColor} />;
+              }
+              const linePath = seg
+                .map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`)
+                .join(' ');
+              return (
+                <path
+                  key={`s-seg-${sIdx}`}
+                  d={linePath}
+                  fill="none"
+                  stroke={secondaryColor}
+                  strokeWidth="2"
+                  strokeDasharray="4 2"
+                  strokeLinecap="round"
+                />
+              );
+            })}
 
             {/* X-axis timestamp labels */}
-            {points.length > 0 && (
+            {axisStartIso && (
               <>
                 <text x={padLeft} y={svgHeight - 6} textAnchor="start" fill="var(--text-muted)" fontSize="10">
-                  {formatAxisTime(points[0].timestamp, range, spanMs, crossDay)}
+                  {formatAxisTime(axisStartIso, range, spanMs, crossDay)}
                 </text>
-                {points.length > 2 && (
+                {axisMidIso && (
                   <text
                     x={padLeft + plotW / 2}
                     y={svgHeight - 6}
@@ -279,10 +376,10 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
                     fill="var(--text-muted)"
                     fontSize="10"
                   >
-                    {formatAxisTime(points[Math.floor(points.length / 2)].timestamp, range, spanMs, crossDay)}
+                    {formatAxisTime(axisMidIso, range, spanMs, crossDay)}
                   </text>
                 )}
-                {points.length > 1 && (
+                {axisEndIso && axisEndIso !== axisStartIso && (
                   <text
                     x={padLeft + plotW}
                     y={svgHeight - 6}
@@ -290,7 +387,7 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
                     fill="var(--text-muted)"
                     fontSize="10"
                   >
-                    {formatAxisTime(points[points.length - 1].timestamp, range, spanMs, crossDay)}
+                    {formatAxisTime(axisEndIso, range, spanMs, crossDay)}
                   </text>
                 )}
               </>
@@ -378,6 +475,149 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
           )}
         </div>
       )}
+    </div>
+  );
+};
+
+interface UptimeTimelineCardProps {
+  segments: TelemetryUptimeSegment[];
+  uptimePct?: number | null;
+  windowStart?: string;
+  windowEnd?: string;
+  range?: string;
+}
+
+export const UptimeTimelineCard: React.FC<UptimeTimelineCardProps> = ({
+  segments,
+  uptimePct,
+  windowStart,
+  windowEnd,
+  range
+}) => {
+  const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+  const startMs = windowStart ? parseTelemetryDate(windowStart)?.getTime() ?? 0 : 0;
+  const endMs = windowEnd ? parseTelemetryDate(windowEnd)?.getTime() ?? 0 : 0;
+  const totalMs = Math.max(
+    1,
+    endMs > startMs ? endMs - startMs : segments.reduce((acc, s) => acc + Math.max(0, s.durationMs), 0)
+  );
+  const crossDay =
+    endMs > startMs && new Date(startMs).toLocaleDateString() !== new Date(endMs).toLocaleDateString();
+
+  const hovered = hoveredIdx !== null && hoveredIdx >= 0 && hoveredIdx < segments.length ? segments[hoveredIdx] : null;
+  const labelForState = (state: TelemetryUptimeSegment['state']) =>
+    state === 'online' ? 'Online' : state === 'offline' ? 'Offline' : 'Before First Check-in';
+  const colorForState = (state: TelemetryUptimeSegment['state']) =>
+    state === 'online'
+      ? '#22c55e'
+      : state === 'offline'
+        ? 'rgba(30, 41, 59, 0.92)'
+        : 'rgba(148, 163, 184, 0.16)';
+
+  return (
+    <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', padding: '1rem 1.25rem' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap' }}>
+          <span style={{ fontSize: '0.96rem', fontWeight: 700, color: 'var(--text-main)' }}>
+            Endpoint Availability / Uptime
+          </span>
+          {uptimePct != null && (
+            <span
+              className={`status-pill ${uptimePct >= 99 ? 'status-online' : uptimePct >= 90 ? 'status-reboot' : 'status-critical'}`}
+              style={{ fontSize: '0.7rem' }}
+            >
+              {uptimePct.toFixed(uptimePct >= 99.9 ? 2 : 1)}% online
+            </span>
+          )}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '0.9rem', fontSize: '0.72rem', color: 'var(--text-dim)' }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+            <span style={{ width: '10px', height: '10px', borderRadius: '2px', background: '#22c55e', display: 'inline-block' }} />
+            Online
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+            <span style={{ width: '10px', height: '10px', borderRadius: '2px', background: 'rgba(30, 41, 59, 0.92)', border: '1px solid rgba(148,163,184,0.28)', display: 'inline-block' }} />
+            Offline
+          </span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem' }}>
+            <span style={{ width: '10px', height: '10px', borderRadius: '2px', background: 'rgba(148, 163, 184, 0.16)', display: 'inline-block' }} />
+            No Data
+          </span>
+        </div>
+      </div>
+
+      <div style={{ position: 'relative' }}>
+        <div
+          style={{
+            display: 'flex',
+            width: '100%',
+            height: '28px',
+            borderRadius: '6px',
+            overflow: 'hidden',
+            border: '1px solid var(--border-glass)',
+            background: 'rgba(148, 163, 184, 0.08)'
+          }}
+          onMouseLeave={() => setHoveredIdx(null)}
+        >
+          {segments.length === 0 ? (
+            <div style={{ width: '100%', height: '100%', background: 'rgba(148, 163, 184, 0.12)' }} />
+          ) : (
+            segments.map((seg, idx) => {
+              const pct = Math.max(0.2, (seg.durationMs / totalMs) * 100);
+              const isHov = hoveredIdx === idx;
+              return (
+                <div
+                  key={`${seg.state}-${seg.start}-${idx}`}
+                  style={{
+                    width: `${pct}%`,
+                    height: '100%',
+                    background: colorForState(seg.state),
+                    opacity: hoveredIdx !== null && !isHov ? 0.6 : 1,
+                    transition: 'opacity 0.12s ease',
+                    cursor: 'crosshair',
+                    boxShadow: isHov ? 'inset 0 0 0 1px rgba(255,255,255,0.45)' : undefined
+                  }}
+                  onMouseEnter={() => setHoveredIdx(idx)}
+                />
+              );
+            })
+          )}
+        </div>
+
+        {hovered && (
+          <div
+            style={{
+              marginTop: '0.4rem',
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+              fontSize: '0.73rem',
+              padding: '0.35rem 0.65rem',
+              borderRadius: '6px',
+              background: 'var(--surface-elevated)',
+              border: '1px solid var(--border-glass)'
+            }}
+          >
+            <span style={{ fontWeight: 700, color: hovered.state === 'online' ? '#4ade80' : hovered.state === 'offline' ? '#94a3b8' : 'var(--text-dim)' }}>
+              {labelForState(hovered.state)} • {formatDurationMs(hovered.durationMs)}
+            </span>
+            <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '0.7rem' }}>
+              {parseTelemetryDate(hovered.start)?.toLocaleString() || hovered.start} →{' '}
+              {parseTelemetryDate(hovered.end)?.toLocaleString() || hovered.end}
+            </span>
+          </div>
+        )}
+
+        {windowStart && windowEnd && (
+          <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.68rem', color: 'var(--text-muted)', marginTop: '0.28rem' }}>
+            <span>{formatAxisTime(windowStart, range, totalMs, crossDay)}</span>
+            <span>{formatAxisTime(new Date(startMs + totalMs / 2).toISOString(), range, totalMs, crossDay)}</span>
+            <span>{formatAxisTime(windowEnd, range, totalMs, crossDay)}</span>
+          </div>
+        )}
+      </div>
     </div>
   );
 };

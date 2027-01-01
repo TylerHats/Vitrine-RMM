@@ -20,6 +20,7 @@ import { cutAtFirst } from '../../utils/safeTrim.js';
 import {
   getActiveAgentSlotBinaryPath,
   getActiveAgentSlotVersion,
+  readAgentSlotMetadata,
   osTypeToAgentFamily,
   type AgentFamily
 } from './agentSlots.js';
@@ -1215,8 +1216,13 @@ export async function queueAgentOtaUpdateForDevice(
   const allowRollback = opts.allowRollback !== undefined ? opts.allowRollback : effPolicy.auto_rollback;
 
   const taskId = `task-ota-${crypto.randomUUID().slice(0, 10)}`;
+  const slotFam = osTypeToAgentFamily(String(dev.os_type || 'windows'));
+  const slotMeta = slotFam ? readAgentSlotMetadata(slotFam) : null;
   const payloadObj: Record<string, unknown> = {
     targetVersion: targetVer,
+    ...(slotMeta?.channel ? { channel: slotMeta.channel } : {}),
+    ...(slotMeta?.commit ? { commit: slotMeta.commit } : {}),
+    ...(slotMeta?.releaseTag ? { releaseTag: slotMeta.releaseTag } : {}),
     platform: meta.platform,
     sha256: meta.sha256,
     signed: meta.signed,

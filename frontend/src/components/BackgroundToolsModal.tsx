@@ -30,6 +30,8 @@ import {
 import { Device, ProcessItem, ProcessTreeItem, ServiceItem, EventLogItem, StartupItem } from '../types/index.js';
 import { MultiTabTerminalPanel } from './MultiTabTerminalPanel.js';
 import { ConfirmActionModal } from './ConfirmActionModal.js';
+import { useModalScrollLock } from '../utils/modalScrollLock.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 import {
   fetchProcesses,
   fetchProcessTree,
@@ -316,6 +318,12 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
   onClose
 }) => {
   const [activeTab, setActiveTab] = useState(initialTab);
+  useModalScrollLock(!isStandalonePopout);
+  const procSort = useTableSort<'pid' | 'name' | 'user' | 'cpu' | 'memoryMb' | 'threads'>();
+  const svcSort = useTableSort<'name' | 'displayName' | 'status' | 'startType'>();
+  const eventSort = useTableSort<'timeGenerated' | 'level' | 'eventId' | 'source' | 'message'>();
+  const taskSort = useTableSort<'name' | 'path' | 'state' | 'lastRunTime' | 'nextRunTime' | 'lastResult'>();
+  const startupSort = useTableSort<'name' | 'location' | 'command'>();
   const [terminalVisited, setTerminalVisited] = useState(initialTab === 'terminal');
   const osType = device.os_type || 'windows';
   const [toolError, setToolError] = useState<string | null>(null);
@@ -1502,12 +1510,12 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <table className="glass-table">
                   <thead>
                     <tr>
-                      <th>PID {procTreeMode ? '/ PPID' : ''}</th>
-                      <th>Process Name</th>
-                      <th>User Account</th>
-                      <th title="Normalized % of total system CPU across all cores (0–100%, matching Task Manager)">CPU % (Total)</th>
-                      <th>RAM (MB)</th>
-                      <th>{procTreeMode ? 'Command Line' : 'Threads'}</th>
+                      <SortableTh label={procTreeMode ? 'PID / PPID' : 'PID'} columnKey="pid" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} />
+                      <SortableTh label="Process Name" columnKey="name" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} />
+                      <SortableTh label="User Account" columnKey="user" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} />
+                      <SortableTh label="CPU % (Total)" columnKey="cpu" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} title="Normalized % of total system CPU across all cores (0–100%, matching Task Manager)" />
+                      <SortableTh label="RAM (MB)" columnKey="memoryMb" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} />
+                      <SortableTh label={procTreeMode ? 'Command Line' : 'Threads'} columnKey="threads" activeKey={procSort.sortKey} direction={procSort.sortDir} onSort={procSort.toggleSort} />
                       <th>Actions</th>
                     </tr>
                   </thead>
@@ -1535,12 +1543,15 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                           }
                           return d;
                         };
-                        const rows = procTree.filter(
-                          (p) =>
-                            !flt ||
-                            p.name.toLowerCase().includes(flt) ||
-                            String(p.pid).includes(flt) ||
-                            String(p.commandLine || '').toLowerCase().includes(flt)
+                        const rows = procSort.sortItems(
+                          procTree.filter(
+                            (p) =>
+                              !flt ||
+                              p.name.toLowerCase().includes(flt) ||
+                              String(p.pid).includes(flt) ||
+                              String(p.commandLine || '').toLowerCase().includes(flt)
+                          ),
+                          (p, k) => (k === 'threads' ? p.commandLine || '' : p[k])
                         );
                         if (rows.length === 0) {
                           return (
@@ -1591,9 +1602,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                           No running processes returned{procFilter ? ' matching filter' : ''}.
                         </td>
                       </tr>
-                    ) : processes
-                      .filter((p) => p.name.toLowerCase().includes(procFilter.toLowerCase()) || p.pid.toString().includes(procFilter))
-                      .map((p) => (
+                    ) : procSort.sortItems(
+                      processes.filter((p) => p.name.toLowerCase().includes(procFilter.toLowerCase()) || p.pid.toString().includes(procFilter)),
+                      (p, k) => p[k]
+                    ).map((p) => (
                         <tr key={p.pid}>
                           <td><strong>{p.pid}</strong></td>
                           <td>{p.name}</td>
@@ -1643,10 +1655,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <table className="glass-table">
                   <thead>
                     <tr>
-                      <th>Service Name</th>
-                      <th>Display Name</th>
-                      <th>Status</th>
-                      <th>Startup Type</th>
+                      <SortableTh label="Service Name" columnKey="name" activeKey={svcSort.sortKey} direction={svcSort.sortDir} onSort={svcSort.toggleSort} />
+                      <SortableTh label="Display Name" columnKey="displayName" activeKey={svcSort.sortKey} direction={svcSort.sortDir} onSort={svcSort.toggleSort} />
+                      <SortableTh label="Status" columnKey="status" activeKey={svcSort.sortKey} direction={svcSort.sortDir} onSort={svcSort.toggleSort} />
+                      <SortableTh label="Startup Type" columnKey="startType" activeKey={svcSort.sortKey} direction={svcSort.sortDir} onSort={svcSort.toggleSort} />
                       <th>Controls</th>
                     </tr>
                   </thead>
@@ -1663,9 +1675,10 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                           No services returned{svcFilter ? ' matching filter' : ''}.
                         </td>
                       </tr>
-                    ) : services
-                      .filter((s) => s.displayName.toLowerCase().includes(svcFilter.toLowerCase()) || s.name.toLowerCase().includes(svcFilter.toLowerCase()))
-                      .map((s) => (
+                    ) : svcSort.sortItems(
+                      services.filter((s) => s.displayName.toLowerCase().includes(svcFilter.toLowerCase()) || s.name.toLowerCase().includes(svcFilter.toLowerCase())),
+                      (s, k) => s[k]
+                    ).map((s) => (
                         <tr key={s.name}>
                           <td><strong>{s.name}</strong></td>
                           <td>{s.displayName}</td>
@@ -1812,11 +1825,11 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <table className="glass-table">
                   <thead>
                     <tr>
-                      <th style={{ width: '140px' }}>Date / Time</th>
-                      <th style={{ width: '110px' }}>Level</th>
-                      <th style={{ width: '90px' }}>Event ID</th>
-                      <th style={{ width: '220px' }}>Source Provider</th>
-                      <th>Message Details</th>
+                      <SortableTh label="Date / Time" columnKey="timeGenerated" activeKey={eventSort.sortKey} direction={eventSort.sortDir} onSort={eventSort.toggleSort} style={{ width: '140px' }} />
+                      <SortableTh label="Level" columnKey="level" activeKey={eventSort.sortKey} direction={eventSort.sortDir} onSort={eventSort.toggleSort} style={{ width: '110px' }} />
+                      <SortableTh label="Event ID" columnKey="eventId" activeKey={eventSort.sortKey} direction={eventSort.sortDir} onSort={eventSort.toggleSort} style={{ width: '90px' }} />
+                      <SortableTh label="Source Provider" columnKey="source" activeKey={eventSort.sortKey} direction={eventSort.sortDir} onSort={eventSort.toggleSort} style={{ width: '220px' }} />
+                      <SortableTh label="Message Details" columnKey="message" activeKey={eventSort.sortKey} direction={eventSort.sortDir} onSort={eventSort.toggleSort} />
                     </tr>
                   </thead>
                   <tbody>
@@ -1840,8 +1853,8 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                           No endpoint event logs returned for this filter.
                         </td>
                       </tr>
-                    ) : eventLogs
-                      .filter((ev) => {
+                    ) : eventSort.sortItems(
+                      eventLogs.filter((ev) => {
                         if (!eventFilter.trim()) return true;
                         const q = eventFilter.toLowerCase();
                         return (
@@ -1849,8 +1862,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                           ev.source.toLowerCase().includes(q) ||
                           ev.message.toLowerCase().includes(q)
                         );
-                      })
-                      .map((ev) => (
+                      }),
+                      (ev, k) => ev[k]
+                    ).map((ev) => (
                         <tr key={ev.id}>
                           <td><span style={{ fontSize: '0.75rem', color: 'var(--text-muted)' }}>{new Date(ev.timeGenerated).toLocaleTimeString()}</span></td>
                           <td>
@@ -2452,12 +2466,12 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   <table className="glass-table">
                     <thead>
                       <tr>
-                        <th>Task Name</th>
-                        <th>Path</th>
-                        <th>State</th>
-                        <th>Last Run</th>
-                        <th>Next Run</th>
-                        <th>Result</th>
+                        <SortableTh label="Task Name" columnKey="name" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
+                        <SortableTh label="Path" columnKey="path" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
+                        <SortableTh label="State" columnKey="state" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
+                        <SortableTh label="Last Run" columnKey="lastRunTime" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
+                        <SortableTh label="Next Run" columnKey="nextRunTime" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
+                        <SortableTh label="Result" columnKey="lastResult" activeKey={taskSort.sortKey} direction={taskSort.sortDir} onSort={taskSort.toggleSort} />
                         <th>Controls</th>
                       </tr>
                     </thead>
@@ -2476,7 +2490,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                               : 'No tasks in this folder matching current filter.'}
                           </td>
                         </tr>
-                      ) : filteredTasks.map((t, i) => (
+                      ) : taskSort.sortItems(filteredTasks, (t, k) => t[k]).map((t, i) => (
                         <tr key={`${t.path}-${t.name}-${i}`}>
                           <td><strong>{t.name}</strong></td>
                           <td style={{ fontSize: '0.74rem', fontFamily: 'monospace' }}>{t.path}</td>
@@ -2626,9 +2640,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                 <table className="glass-table">
                   <thead>
                     <tr>
-                      <th>Name</th>
-                      <th>Location</th>
-                      <th>Command / Unit</th>
+                      <SortableTh label="Name" columnKey="name" activeKey={startupSort.sortKey} direction={startupSort.sortDir} onSort={startupSort.toggleSort} />
+                      <SortableTh label="Location" columnKey="location" activeKey={startupSort.sortKey} direction={startupSort.sortDir} onSort={startupSort.toggleSort} />
+                      <SortableTh label="Command / Unit" columnKey="command" activeKey={startupSort.sortKey} direction={startupSort.sortDir} onSort={startupSort.toggleSort} />
                       <th>Action</th>
                     </tr>
                   </thead>
@@ -2637,7 +2651,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                       <tr><td colSpan={4} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>Enumerating startup items...</td></tr>
                     ) : startupItems.length === 0 ? (
                       <tr><td colSpan={4} style={{ textAlign: 'center', padding: '1.5rem', color: 'var(--text-dim)' }}>No startup entries returned.</td></tr>
-                    ) : startupItems.map((it, idx) => (
+                    ) : startupSort.sortItems(startupItems, (it, k) => it[k]).map((it, idx) => (
                       <tr key={idx}>
                         <td><strong>{it.name}</strong></td>
                         <td><span className="status-pill status-info" style={{ fontSize: '0.7rem' }}>{it.location}</span></td>

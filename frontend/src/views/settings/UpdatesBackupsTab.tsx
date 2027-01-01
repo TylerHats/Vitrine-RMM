@@ -702,8 +702,19 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
               <div style={{ padding: '0.9rem 1.1rem', borderRadius: '8px', background: 'var(--glass-bg)', border: '1px solid var(--glass-border)' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <strong style={{ fontSize: '0.86rem', color: 'var(--secondary)' }}>
-                    Alpha Channel — <code>main</code> HEAD <code>{updaterStatus.latestAlpha?.sha || 'HEAD'}</code> (Installed:{' '}
-                    <code>{updaterStatus.installedCommit || 'HEAD'}</code>)
+                    {(() => {
+                      const base = String(updaterStatus.installedVersion || '0.0.0').replace(/^v/i, '');
+                      const m = base.match(/^(\d+)\.(\d+)\.(\d+)/);
+                      const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : base;
+                      const latestSha = (updaterStatus.latestAlpha?.sha || 'HEAD').slice(0, 7);
+                      const instSha = (updaterStatus.installedCommit || 'HEAD').slice(0, 7);
+                      return (
+                        <>
+                          Alpha Channel — <code>main</code> target <code>v{nextVer}-alpha.{latestSha}</code> (Installed:{' '}
+                          <code>v{nextVer}-alpha.{instSha}</code>)
+                        </>
+                      );
+                    })()}
                   </strong>
                   <span
                     className="status-pill"
@@ -812,7 +823,12 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                         : `Install Target Update (${
                             updaterStatus.channel === 'stable'
                               ? updaterStatus.latestStable?.version || 'latest'
-                              : updaterStatus.latestAlpha?.sha || 'HEAD'
+                              : (() => {
+                                  const base = String(updaterStatus.installedVersion || '0.0.0').replace(/^v/i, '');
+                                  const m = base.match(/^(\d+)\.(\d+)\.(\d+)/);
+                                  const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : base;
+                                  return `v${nextVer}-alpha.${(updaterStatus.latestAlpha?.sha || 'HEAD').slice(0, 7)}`;
+                                })()
                           })`}
                 </span>
               </button>

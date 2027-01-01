@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp, KeyRound, Plug, Unplug, Download, Clock, X } from 'lucide-react';
+import { ArrowRightLeft, Search, Rocket, ShieldCheck, Trash2, CheckCircle2, AlertTriangle, ChevronDown, ChevronUp, KeyRound, Plug, Unplug, Download, Clock, X, RefreshCw, RotateCw } from 'lucide-react';
 import { AuthUser, MeshMigrationQueueItem, Tenant } from '../types/index.js';
 import {
   fetchMigrationProviders,
@@ -14,6 +14,9 @@ import {
   disconnectMeshMigration,
   fetchMeshMigrationQueue,
   cancelMeshMigrationQueueItem,
+  deleteImportedMeshMigrationDevice,
+  refreshMeshMigrationStatus,
+  resyncMeshMigrationEndpoints,
   type MeshMigrationDiscoveredAgent,
   type MeshMigrationDiscoveredGroup,
   type MeshMigrationGroupMapping
@@ -21,6 +24,7 @@ import {
 import { formatMigrationStage, formatOsLabel } from '../utils/displayFormatters.js';
 import { isSuperAdmin as checkIsSuperAdmin } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 
 interface MigrationProviderItem {
   id: string;
@@ -34,9 +38,24 @@ interface MigrationEndpointItem {
   ipAddress?: string | null;
   tenantName?: string | null;
   osType?: string | null;
+  meshNodeId?: string | null;
+  meshOnline?: boolean;
+  hasLegacyAgent?: boolean;
+  companionInstalled?: boolean;
   agentTransport?: string | null;
   nativeWssConnected?: boolean;
   stage: string;
+  migrationStatus?: 'vitrine_verified' | 'vitrine_deployed' | 'vitrine_offline' | 'pending_deploy' | 'mesh_online' | 'offline';
+  queueStatus?: string | null;
+  queueAttempts?: number;
+  queueLastError?: string | null;
+}
+
+function shortenMeshNodeId(raw?: string | null): string {
+  const s = String(raw || '').trim();
+  if (!s || s.startsWith('native-migrated-')) return '';
+  if (s.length <= 16) return s;
+  return `${s.slice(0, 8)}…${s.slice(-6)}`;
 }
 
 interface MigrationStepResult {
@@ -92,6 +111,9 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
   const [mcGroupMappings, setMcGroupMappings] = useState<Record<string, MeshMigrationGroupMapping>>({});
   const [meshQueue, setMeshQueue] = useState<MeshMigrationQueueItem[]>([]);
   const [cancellingQueueId, setCancellingQueueId] = useState<string | null>(null);
+  const [removeTarget, setRemoveTarget] = useState<MigrationEndpointItem | null>(null);
+  const [confirmResyncOpen, setConfirmResyncOpen] = useState(false);
+  const tableSort = useTableSort<'hostname' | 'client' | 'transport' | 'status' | 'stage'>();
 
   useEffect(() => {
     if (!isSuperAdmin || providerId !== 'meshcentral2') return;
@@ -407,6 +429,105 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
     }
   };
 
+  const handleRefreshMeshStatus = async () => {
+    setBusyAction('refresh-mesh');
+    try {
+      const res = await refreshMeshMigrationStatus({
+        url: mcUrl.trim() || undefined,
+        apiToken: mcToken.trim() || undefined,
+        allowSelfSigned: mcAllowSelfSigned
+      });
+      if (!res.success) {
+        setResultsLog((prev) => [`⚠ MeshCentral status refresh failed: ${res.error || 'Request failed'}`, ...prev]);
+        return;
+      }
+      const staleHint =
+        res.staleCount && res.staleCount > 0
+          ? ` • ${res.staleCount} stale imported endpoint(s) no longer in MeshCentral (use Resync to remove)`
+          : '';
+      const queueHint =
+        res.triggeredQueueCount && res.triggeredQueueCount > 0
+          ? ` • Triggered ${res.triggeredQueueCount} pending auto-deploy(s)`
+          : '';
+      setResultsLog((prev) => [
+        `✓ Refreshed MeshCentral status: ${res.onlineCount ?? 0} online, ${res.offlineCount ?? 0} offline${staleHint}${queueHint}`,
+        ...prev
+      ]);
+      await handleScan(providerId);
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `⚠ MeshCentral status refresh failed: ${err instanceof Error ? err.message : 'Request failed'}`,
+        ...prev
+      ]);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleResyncMeshEndpoints = async () => {
+    setBusyAction('resync-mesh');
+    try {
+      const res = await resyncMeshMigrationEndpoints({
+        url: mcUrl.trim() || undefined,
+        apiToken: mcToken.trim() || undefined,
+        allowSelfSigned: mcAllowSelfSigned
+      });
+      if (!res.success) {
+        setResultsLog((prev) => [`⚠ MeshCentral resync failed: ${res.error || 'Request failed'}`, ...prev]);
+        return;
+      }
+      const removedIds = new Set(res.removedDeviceIds || []);
+      if (removedIds.size > 0) {
+        setSelectedIds((prev) => prev.filter((id) => !removedIds.has(id)));
+      }
+      const summary =
+        res.removedCount && res.removedCount > 0
+          ? `Removed ${res.removedCount} stale endpoint(s) (${(res.removedHostnames || []).join(', ')})`
+          : 'All imported endpoints still exist in MeshCentral';
+      setResultsLog((prev) => [
+        `✓ Resync complete: ${summary} • ${res.onlineCount ?? 0} online, ${res.offlineCount ?? 0} offline`,
+        ...prev
+      ]);
+      await handleScan(providerId);
+      onFleetChanged?.();
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `⚠ MeshCentral resync failed: ${err instanceof Error ? err.message : 'Request failed'}`,
+        ...prev
+      ]);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRemoveImportedDevice = async (target: MigrationEndpointItem) => {
+    setBusyAction('remove-device');
+    try {
+      const res = await deleteImportedMeshMigrationDevice(target.deviceId);
+      if (!res.success) {
+        setResultsLog((prev) => [
+          `${target.hostname}: ⚠ ${res.error || 'Failed to remove imported endpoint'}`,
+          ...prev
+        ]);
+        return;
+      }
+      setSelectedIds((prev) => prev.filter((id) => id !== target.deviceId));
+      setResultsLog((prev) => [
+        `${target.hostname}: ✓ Removed imported endpoint from migration list`,
+        ...prev
+      ]);
+      await handleScan(providerId);
+      onFleetChanged?.();
+    } catch (err: unknown) {
+      setResultsLog((prev) => [
+        `${target.hostname}: ⚠ ${err instanceof Error ? err.message : 'Failed to remove imported endpoint'}`,
+        ...prev
+      ]);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
   };
@@ -512,7 +633,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
               <div>
                 <div style={{ fontWeight: 600, fontSize: '0.95rem' }}>Connect &amp; Import from MeshCentral 2</div>
                 <div style={{ fontSize: '0.76rem', color: 'var(--text-muted)' }}>
-                  Migration-only bridge — connects only while migrating endpoints from an existing MeshCentral 2 server
+                  Connect to an existing MeshCentral 2 server to discover groups, import endpoints, monitor online status, and deploy the native Vitrine agent.
                 </div>
               </div>
             </div>
@@ -773,7 +894,14 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                                   }
                                 />
                               </td>
-                              <td>{a.hostname}</td>
+                              <td>
+                                <div>{a.hostname}</div>
+                                {a.nodeId && (
+                                  <div style={{ fontSize: '0.66rem', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }} title={a.nodeId}>
+                                    ID: {shortenMeshNodeId(a.nodeId)}
+                                  </div>
+                                )}
+                              </td>
                               <td>{a.meshName}</td>
                               <td style={{ color: gm?.mode === 'skip' ? 'var(--text-dim)' : 'var(--primary)' }}>{targetLabel}</td>
                               <td>{formatOsLabel(a.osType)}</td>
@@ -817,6 +945,32 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
           <button type="button" className="btn-glass" style={{ fontSize: '0.75rem' }} onClick={() => setSelectedIds([])}>
             Clear
           </button>
+          {isSuperAdmin && providerId === 'meshcentral2' && (
+            <>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.75rem' }}
+                disabled={Boolean(busyAction)}
+                onClick={() => void handleRefreshMeshStatus()}
+                title="Refresh live online/offline status from MeshCentral for imported endpoints"
+              >
+                <RefreshCw size={13} className={busyAction === 'refresh-mesh' ? 'spin' : ''} />{' '}
+                {busyAction === 'refresh-mesh' ? 'Refreshing...' : 'Refresh Mesh Status'}
+              </button>
+              <button
+                type="button"
+                className="btn-glass"
+                style={{ fontSize: '0.75rem' }}
+                disabled={Boolean(busyAction)}
+                onClick={() => setConfirmResyncOpen(true)}
+                title="Check imported endpoints against MeshCentral and automatically remove stale un-enrolled entries"
+              >
+                <RotateCw size={13} className={busyAction === 'resync-mesh' ? 'spin' : ''} />{' '}
+                {busyAction === 'resync-mesh' ? 'Resyncing...' : 'Resync'}
+              </button>
+            </>
+          )}
           <input
             type="text"
             className="glass-input"
@@ -859,24 +1013,39 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
             <thead>
               <tr>
                 <th style={{ width: '36px' }}></th>
-                <th>Hostname</th>
-                <th>Client / OS</th>
-                <th>Connection Mode</th>
-                <th>Agent Status</th>
-                <th>Migration Stage</th>
+                <SortableTh label="Hostname" columnKey="hostname" activeKey={tableSort.sortKey} direction={tableSort.sortDir} onSort={tableSort.toggleSort} />
+                <SortableTh label="Client / OS" columnKey="client" activeKey={tableSort.sortKey} direction={tableSort.sortDir} onSort={tableSort.toggleSort} />
+                <SortableTh label="Connection Mode" columnKey="transport" activeKey={tableSort.sortKey} direction={tableSort.sortDir} onSort={tableSort.toggleSort} />
+                <SortableTh label="Agent Status" columnKey="status" activeKey={tableSort.sortKey} direction={tableSort.sortDir} onSort={tableSort.toggleSort} />
+                <SortableTh label="Migration Stage" columnKey="stage" activeKey={tableSort.sortKey} direction={tableSort.sortDir} onSort={tableSort.toggleSort} />
+                {isSuperAdmin && providerId === 'meshcentral2' && <th style={{ textAlign: 'right', width: '96px' }}>Actions</th>}
               </tr>
             </thead>
             <tbody>
               {items.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
+                  <td colSpan={isSuperAdmin && providerId === 'meshcentral2' ? 7 : 6} style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-dim)' }}>
                     No managed endpoints discovered in fleet.
                   </td>
                 </tr>
               ) : (
-                items.map((item) => {
+                tableSort.sortItems(items, (item, key) => {
+                  switch (key) {
+                    case 'hostname': return item.hostname || '';
+                    case 'client': return `${item.tenantName || ''} ${item.osType || ''}`;
+                    case 'transport': return item.agentTransport || '';
+                    case 'status': return item.migrationStatus || (item.nativeWssConnected ? 'vitrine_verified' : item.meshOnline ? 'mesh_online' : 'offline');
+                    case 'stage': return item.stage || '';
+                  }
+                }).map((item) => {
                   const checked = selectedIds.includes(item.deviceId);
                   const queuedEntry = queueByDeviceId.get(item.deviceId);
+                  const canRemoveImported =
+                    isSuperAdmin &&
+                    providerId === 'meshcentral2' &&
+                    item.stage === 'legacy_only' &&
+                    !item.nativeWssConnected &&
+                    !item.companionInstalled;
                   const transportLabel =
                     item.agentTransport === 'native_wss' || item.agentTransport === 'native'
                       ? 'Vitrine Native'
@@ -887,6 +1056,7 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                           : item.agentTransport
                             ? String(item.agentTransport)
                             : 'Not Enrolled';
+                  const shortNode = shortenMeshNodeId(item.meshNodeId);
                   return (
                     <tr key={item.deviceId}>
                       <td>
@@ -894,7 +1064,14 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                       </td>
                       <td>
                         <strong>{item.hostname}</strong>
-                        <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }}>{item.ipAddress || '—'}</div>
+                        <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span>{item.ipAddress || '—'}</span>
+                          {shortNode && (
+                            <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.67rem', opacity: 0.85 }} title={item.meshNodeId || undefined}>
+                              ID: {shortNode}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td style={{ fontSize: '0.82rem' }}>
                         {item.tenantName} • {formatOsLabel(item.osType)}
@@ -903,9 +1080,38 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                         {transportLabel}
                       </td>
                       <td>
-                        {item.nativeWssConnected ? (
+                        {item.migrationStatus === 'vitrine_verified' || (item.nativeWssConnected && item.stage !== 'dual_stack_unverified') ? (
                           <span className="status-pill status-online" style={{ fontSize: '0.7rem' }}>
-                            <CheckCircle2 size={11} /> Online
+                            <CheckCircle2 size={11} /> Vitrine Verified
+                          </span>
+                        ) : item.migrationStatus === 'vitrine_deployed' || item.stage === 'dual_stack_unverified' ? (
+                          <span className="status-pill status-info" style={{ fontSize: '0.7rem' }}>
+                            <ShieldCheck size={11} /> Vitrine Deployed
+                          </span>
+                        ) : item.migrationStatus === 'vitrine_offline' || item.stage === 'native_offline' ? (
+                          <span className="status-pill status-offline" style={{ fontSize: '0.7rem' }}>
+                            <AlertTriangle size={11} /> Vitrine Offline
+                          </span>
+                        ) : queuedEntry || item.migrationStatus === 'pending_deploy' ? (
+                          <span
+                            className="status-pill status-info"
+                            style={{ fontSize: '0.7rem' }}
+                            title={
+                              queuedEntry?.last_error
+                                ? `Pending Auto-Push (Attempts: ${queuedEntry.attempts}) — Last error: ${queuedEntry.last_error}`
+                                : 'Vitrine monitors MeshCentral periodically and automatically deploys once this endpoint comes online.'
+                            }
+                          >
+                            <Clock size={11} />{' '}
+                            {queuedEntry?.status === 'deploying'
+                              ? 'Deploying Vitrine'
+                              : item.meshOnline
+                                ? 'Pending Deploy (Mesh Online)'
+                                : 'Pending Deploy (Mesh Offline)'}
+                          </span>
+                        ) : item.migrationStatus === 'mesh_online' || item.meshOnline ? (
+                          <span className="status-pill status-reboot" style={{ fontSize: '0.7rem' }}>
+                            <CheckCircle2 size={11} /> MeshCentral Online
                           </span>
                         ) : (
                           <span className="status-pill status-offline" style={{ fontSize: '0.7rem' }}>
@@ -922,32 +1128,35 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
                             {formatMigrationStage(item.stage)}
                           </span>
                           {queuedEntry && (
-                            <>
-                              <span
-                                className="status-pill status-info"
-                                style={{ fontSize: '0.68rem' }}
-                                title={
-                                  queuedEntry.last_error
-                                    ? `Pending Auto-Push (Attempts: ${queuedEntry.attempts}) — Last error: ${queuedEntry.last_error}`
-                                    : `Queued for automatic native agent deployment once online (Attempts: ${queuedEntry.attempts})`
-                                }
-                              >
-                                <Clock size={11} /> {queuedEntry.status === 'deploying' ? 'Deploying' : 'Pending'}
-                              </span>
-                              <button
-                                type="button"
-                                className="btn-glass"
-                                style={{ fontSize: '0.66rem', padding: '0.12rem 0.42rem', color: 'var(--accent-danger)' }}
-                                disabled={cancellingQueueId === item.deviceId}
-                                onClick={() => void handleCancelQueueItem(item.deviceId, item.hostname)}
-                                title="Cancel queued auto-push"
-                              >
-                                <X size={10} /> {cancellingQueueId === item.deviceId ? 'Cancelling...' : 'Cancel'}
-                              </button>
-                            </>
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ fontSize: '0.66rem', padding: '0.12rem 0.42rem', color: 'var(--accent-danger)' }}
+                              disabled={cancellingQueueId === item.deviceId}
+                              onClick={() => void handleCancelQueueItem(item.deviceId, item.hostname)}
+                              title="Cancel queued auto-push"
+                            >
+                              <X size={10} /> {cancellingQueueId === item.deviceId ? 'Cancelling...' : 'Cancel Queue'}
+                            </button>
                           )}
                         </div>
                       </td>
+                      {isSuperAdmin && providerId === 'meshcentral2' && (
+                        <td style={{ textAlign: 'right' }}>
+                          {canRemoveImported && (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ fontSize: '0.68rem', padding: '0.2rem 0.5rem', color: 'var(--accent-danger)' }}
+                              disabled={Boolean(busyAction)}
+                              onClick={() => setRemoveTarget(item)}
+                              title={queuedEntry ? 'Remove imported endpoint and cancel pending auto-deploy' : 'Remove imported endpoint from migration list'}
+                            >
+                              <Trash2 size={12} /> Remove
+                            </button>
+                          )}
+                        </td>
+                      )}
                     </tr>
                   );
                 })
@@ -956,6 +1165,46 @@ export const MigrationsHubView: React.FC<MigrationsHubViewProps> = ({
           </table>
         </div>
       </div>
+      <ConfirmActionModal
+        isOpen={Boolean(removeTarget)}
+        onClose={() => {
+          if (busyAction !== 'remove-device') setRemoveTarget(null);
+        }}
+        onConfirm={async () => {
+          if (removeTarget) {
+            await handleRemoveImportedDevice(removeTarget);
+          }
+          setRemoveTarget(null);
+        }}
+        title="Remove Imported Endpoint"
+        description={
+          removeTarget
+            ? `Remove "${removeTarget.hostname}" from the migration list?${
+                queueByDeviceId.has(removeTarget.deviceId)
+                  ? ' This will also cancel its pending automatic Vitrine deployment.'
+                  : ''
+              } Endpoints with a deployed or verified Vitrine agent cannot be removed here.`
+            : ''
+        }
+        confirmLabel="Remove Endpoint"
+        variant="danger"
+        loading={busyAction === 'remove-device'}
+      />
+      <ConfirmActionModal
+        isOpen={confirmResyncOpen}
+        onClose={() => {
+          if (busyAction !== 'resync-mesh') setConfirmResyncOpen(false);
+        }}
+        onConfirm={async () => {
+          await handleResyncMeshEndpoints();
+          setConfirmResyncOpen(false);
+        }}
+        title="Resync with MeshCentral"
+        description="Check all imported endpoints without a Vitrine agent against the connected MeshCentral server. Any endpoint that no longer exists in MeshCentral will be removed automatically (and any pending deploy cancelled). Online/offline statuses will also be refreshed."
+        confirmLabel="Resync Now"
+        variant="warning"
+        loading={busyAction === 'resync-mesh'}
+      />
       <ConfirmActionModal
         isOpen={confirmUninstallOpen}
         onClose={() => {

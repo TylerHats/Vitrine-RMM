@@ -36,7 +36,8 @@ test('buildWindowsTelemetryScript preserves literal Windows paths and regexes in
 
 test('buildWindowsTelemetryScript keeps lightweight non-detailed mode valid', () => {
   const script = buildWindowsTelemetryScript(false);
-  assert.ok(script.includes('Write-Output "__VJ_START__$out__VJ_END__"'));
+  assert.ok(script.includes('Write-Output ("__VJ_START__" + $out + "__VJ_END__")'));
+  assert.ok(!script.includes('$out__VJ_END__'), 'PowerShell must not parse $out__VJ_END__ as a single variable');
   assert.ok(!script.includes('Win32_PerfFormattedData_GPUPerformanceCounters_GPUEngine'));
   assert.equal((script.match(/Get-CimInstance Win32_Processor/g) || []).length, 1);
   assert.equal((script.match(/Get-CimInstance Win32_ComputerSystem/g) || []).length, 1);

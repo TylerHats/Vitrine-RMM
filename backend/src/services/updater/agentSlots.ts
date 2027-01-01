@@ -230,6 +230,14 @@ export function resolveLiveServerCommit(): string {
   return APP_INSTALLED_COMMIT;
 }
 
+export function formatLookAheadAlphaVersion(baseVersion: string | null | undefined, commit?: string | null): string {
+  const clean = cleanSlotSemver(baseVersion) || String(baseVersion || '0.0.0').replace(/^v/i, '').trim() || '0.0.0';
+  const m = clean.match(/^(\d+)\.(\d+)\.(\d+)/);
+  const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : clean;
+  const sha7 = normShortSha(commit);
+  return `v${nextVer}-alpha${sha7 && sha7 !== 'alpha' ? `.${sha7}` : ''}`;
+}
+
 export function computeAgentSlotAlignment(params: {
   channel: AgentSlotChannel;
   serverVersion: string;
@@ -272,7 +280,7 @@ export function computeAgentSlotAlignment(params: {
 
   const fmt = (ver: string, sha: string | null) =>
     channel === 'alpha'
-      ? `Alpha${sha && sha !== 'alpha' ? ` @ ${sha}` : ''} (base v${ver})`
+      ? formatLookAheadAlphaVersion(ver, sha)
       : `v${ver}${sha ? ` (${sha})` : ''}`;
 
   if (!instVer) {

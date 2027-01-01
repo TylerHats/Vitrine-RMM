@@ -53,6 +53,7 @@ import {
   stopNativeRemoteSession
 } from '../services/api.js';
 import { copyToClipboard } from '../utils/clipboard.js';
+import { useModalScrollLock } from '../utils/modalScrollLock.js';
 import { MfaChallengeModal } from './MfaChallengeModal.js';
 const AmtKvmCanvas = React.lazy(() => import('./AmtKvmCanvas.js').then((m) => ({ default: m.AmtKvmCanvas })));
 const AmtSolTerminal = React.lazy(() => import('./AmtSolTerminal.js').then((m) => ({ default: m.AmtSolTerminal })));
@@ -116,7 +117,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [consentRetrySeq, setConsentRetrySeq] = useState(0);
   const [bypassingConsent, setBypassingConsent] = useState(false);
   const [consentError, setConsentError] = useState<string | null>(null);
+  useModalScrollLock(!isStandalonePopout);
   const [autoLockOnDisconnect, setAutoLockOnDisconnect] = useState(true);
+  const [hadInteractiveSession, setHadInteractiveSession] = useState<boolean>(!isGhostSession);
+  const [showCloseConfirmModal, setShowCloseConfirmModal] = useState<boolean>(false);
+  if (sessionMode === 'kvm' && !hadInteractiveSession) {
+    setHadInteractiveSession(true);
+  }
   const [recordSeconds, setRecordSeconds] = useState(0);
   const [stealthForTechs, setStealthForTechs] = useState(false);
   const [policyVisualIndicator, setPolicyVisualIndicator] = useState(true);
@@ -749,8 +756,9 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     return () => clearInterval(interval);
   }, [recState.enabled, recState.paused]);
 
-  const handleClose = useCallback(async () => {
+  const executeCloseSession = useCallback(async (shouldLockOverride?: boolean) => {
     if (closingAndSaving) return;
+    setShowCloseConfirmModal(false);
     if (consentRequestId && !effectiveConsentGranted && consentOutcomeRef.current === 'pending') {
       cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
     }
@@ -771,7 +779,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         }
       }
 
-      if (!saveFailed && autoLockOnDisconnect && !isGuestPortal && effectiveConsentGranted) {
+      const allowLock =
+        shouldLockOverride !== undefined
+          ? shouldLockOverride
+          : sessionMode === 'ghost'
+            ? false
+            : autoLockOnDisconnect;
+      if (!saveFailed && allowLock && !isGuestPortal && (effectiveConsentGranted || hadInteractiveSession)) {
         await lockDeviceScreen(device.id).catch(() => {});
       }
     } finally {
@@ -789,9 +803,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     sessionDescriptor?.sessionId,
     isGuestPortal,
     recState.enabled,
+    sessionMode,
     autoLockOnDisconnect,
+    hadInteractiveSession,
     onClose
   ]);
+
+  const handleClose = useCallback(async () => {
+    if (closingAndSaving) return;
+    if (sessionMode === 'ghost' && hadInteractiveSession && !isGuestPortal) {
+      setShowCloseConfirmModal(true);
+      return;
+    }
+    await executeCloseSession();
+  }, [closingAndSaving, sessionMode, hadInteractiveSession, isGuestPortal, executeCloseSession]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -1658,13 +1683,14 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
             }
             if (msg.type === 'media_clipboard' && typeof msg.text === 'string' && msg.text.length > 0) {
               setRemoteClipboardText(msg.text);
-              if (autoSyncClipboardRef.current && navigator.clipboard?.writeText) {
+              const isExplicit = Boolean(msg.explicitPull);
+              if ((isExplicit || autoSyncClipboardRef.current) && navigator.clipboard?.writeText) {
                 navigator.clipboard.writeText(msg.text).then(() => {
-                  showTransientBanner('Synced remote clipboard text.');
+                  showTransientBanner(isExplicit ? 'Synced copied text from endpoint.' : 'Synced remote clipboard text.');
                 }).catch(() => {
-                  showTransientBanner('Received remote clipboard text (click Copy inside Clipboard menu).');
+                  showTransientBanner('Received remote clipboard text (click Copy inside Typing menu).');
                 });
-              } else {
+              } else if (!isExplicit) {
                 showTransientBanner('Received clipboard content from remote endpoint (Auto-sync OFF).');
               }
               return;
@@ -2415,27 +2441,36 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
               </button>
             )}
 
-            {!isGuestPortal && (
+            {!isGuestPortal && (() => {
+              const pureGhost = sessionMode === 'ghost' && !hadInteractiveSession;
+              return (
               <button
                 type="button"
                 className="btn-glass"
+                disabled={pureGhost}
                 style={{
                   padding: '0.28rem 0.55rem',
                   fontSize: '0.72rem',
-                  borderColor: autoLockOnDisconnect ? 'rgba(16, 185, 129, 0.45)' : undefined,
-                  color: autoLockOnDisconnect ? 'var(--accent-success)' : 'var(--text-muted)'
+                  opacity: pureGhost ? 0.45 : 1,
+                  borderColor: !pureGhost && autoLockOnDisconnect ? 'rgba(16, 185, 129, 0.45)' : undefined,
+                  color: !pureGhost && autoLockOnDisconnect ? 'var(--accent-success)' : 'var(--text-muted)'
                 }}
-                onClick={() => setAutoLockOnDisconnect(!autoLockOnDisconnect)}
+                onClick={() => {
+                  if (!pureGhost) setAutoLockOnDisconnect(!autoLockOnDisconnect);
+                }}
                 title={
-                  autoLockOnDisconnect
-                    ? 'Endpoint screen will lock automatically when this session disconnects'
-                    : 'Auto-Lock on Disconnect is disabled'
+                  pureGhost
+                    ? 'Auto-Lock only applies to Interactive Desktop sessions (not Ghost sessions)'
+                    : autoLockOnDisconnect
+                      ? 'Endpoint screen will lock automatically when this session disconnects'
+                      : 'Auto-Lock on Disconnect is disabled'
                 }
               >
                 <Lock size={13} />
                 <span>Auto-Lock</span>
               </button>
-            )}
+              );
+            })()}
 
             <button
               type="button"
@@ -3131,19 +3166,59 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                     </div>
                   )}
 
-                  {/* Autotype & Clipboard Popover */}
+                  {/* Split Auto-Type + Advanced Typing/Clipboard Dropdown */}
                   {!isReadOnlyMode && (
-                    <div style={{ position: 'relative' }}>
+                    <div style={{ position: 'relative', display: 'inline-flex', alignItems: 'stretch' }}>
+                      <button
+                        type="button"
+                        className="btn-glass"
+                        style={{
+                          padding: '0.22rem 0.48rem',
+                          fontSize: '0.71rem',
+                          borderTopRightRadius: 0,
+                          borderBottomRightRadius: 0,
+                          borderRight: 'none'
+                        }}
+                        title="Immediately auto-type current clipboard contents as keystrokes"
+                        onClick={async () => {
+                          if (!navigator.clipboard?.readText) {
+                            showTransientBanner('Clipboard read unavailable — use the Typing dropdown to paste manually.', true);
+                            return;
+                          }
+                          try {
+                            const clip = await navigator.clipboard.readText();
+                            if (!clip) {
+                              showTransientBanner('Your clipboard is empty.');
+                              return;
+                            }
+                            const safeClip = clip.slice(0, 8192);
+                            sendMediaControl({ type: 'media_input', event: 'text_input', text: safeClip });
+                            showTransientBanner(`Auto-typed ${safeClip.length} character(s) from clipboard.`);
+                          } catch {
+                            showTransientBanner('Browser blocked clipboard access — open the Typing dropdown to paste.', true);
+                          }
+                        }}
+                        id="remote-autotype-quick-btn"
+                      >
+                        <ClipboardPaste size={12} />
+                        <span>Auto-Type</span>
+                      </button>
                       <button
                         ref={autotypeBtnRef}
                         type="button"
                         className={`btn-glass ${openPopover === 'autotype' ? 'btn-primary' : ''}`}
-                        style={{ padding: '0.22rem 0.52rem', fontSize: '0.71rem' }}
+                        style={{
+                          padding: '0.22rem 0.3rem',
+                          fontSize: '0.71rem',
+                          borderTopLeftRadius: 0,
+                          borderBottomLeftRadius: 0
+                        }}
+                        title="Typing & Clipboard options"
+                        aria-label="Typing and clipboard options"
                         onClick={handleOpenAutotypePopover}
                         id="remote-autotype-btn"
                       >
-                        <ClipboardPaste size={12} />
-                        <span>Autotype</span>
+                        <ChevronDown size={12} />
                       </button>
                       {openPopover === 'autotype' && (
                         <div
@@ -3756,6 +3831,23 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       });
                       return;
                     }
+                    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'c') {
+                      sendMediaControl({
+                        type: 'media_input',
+                        event: 'key_tap',
+                        key: 'c',
+                        code: 'KeyC',
+                        keyCode: 67,
+                        ctrl: true,
+                        alt: false,
+                        shift: false,
+                        meta: false
+                      });
+                      window.setTimeout(() => {
+                        sendMediaControl({ type: 'media_clipboard_pull' });
+                      }, 120);
+                      return;
+                    }
                     if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
                       if (navigator.clipboard?.readText) {
                         interceptedPasteKeyRef.current = true;
@@ -3778,15 +3870,20 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                           .readText()
                           .then((clip) => {
                             if (clip && clip.length > 0) {
-                              const safeClip = clip.slice(0, 8192);
-                              sendMediaControl({
-                                type: 'media_input',
-                                event: 'text_input',
-                                text: safeClip
-                              });
-                              showTransientBanner(
-                                `Auto-typed clipboard (${safeClip.length} char${safeClip.length === 1 ? '' : 's'})`
-                              );
+                              sendMediaControl({ type: 'media_clipboard', text: clip.slice(0, 65536) });
+                              window.setTimeout(() => {
+                                sendMediaControl({
+                                  type: 'media_input',
+                                  event: 'key_tap',
+                                  key: 'v',
+                                  code: 'KeyV',
+                                  keyCode: 86,
+                                  ctrl: true,
+                                  alt: false,
+                                  shift: false,
+                                  meta: false
+                                });
+                              }, 45);
                             } else {
                               sendMediaControl({
                                 type: 'media_input',
@@ -3923,6 +4020,27 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   >
                     <Terminal size={13} /> Apps
                   </button>
+                  {!isReadOnlyMode && (
+                    <button
+                      type="button"
+                      className="btn-glass"
+                      style={{
+                        fontSize: '0.71rem',
+                        padding: '0.26rem 0.56rem',
+                        flexShrink: 0,
+                        borderColor: 'rgba(248, 113, 113, 0.3)',
+                        color: '#fca5a5'
+                      }}
+                      title="Close all running Ghost session applications and reset the Ghost desktop"
+                      onClick={() => {
+                        sendMediaControl({ type: 'ghost_clear' });
+                        setGhostStartOpen(false);
+                        showTransientBanner('Cleared Ghost session applications.');
+                      }}
+                    >
+                      <Trash2 size={12} /> Clear
+                    </button>
+                  )}
                   {ghostStartOpen && !isReadOnlyMode && (
                     <div
                       style={{
@@ -4272,6 +4390,65 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           )}
         </div>
       </div>
+
+      {showCloseConfirmModal && (
+        <div
+          style={{
+            position: 'fixed',
+            inset: 0,
+            background: 'rgba(2, 6, 23, 0.72)',
+            backdropFilter: 'blur(6px)',
+            zIndex: 1200,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+        >
+          <div
+            className="glass-card"
+            style={{
+              maxWidth: '460px',
+              width: '100%',
+              padding: '1.35rem',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: '0.9rem'
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+              <Lock size={18} color="var(--primary)" />
+              <h3 style={{ margin: 0, fontSize: '1.02rem' }}>Close Remote Session?</h3>
+            </div>
+            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              You also had an active <strong>Interactive Desktop</strong> session open in this window. Ghost session apps will remain running in the background until explicitly cleared.
+            </p>
+            <div style={{ display: 'flex', gap: '0.55rem', justifyContent: 'flex-end', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn-glass"
+                onClick={() => setShowCloseConfirmModal(false)}
+              >
+                Stay Connected
+              </button>
+              <button
+                type="button"
+                className="btn-glass"
+                onClick={() => void executeCloseSession(false)}
+              >
+                Close Without Locking
+              </button>
+              <button
+                type="button"
+                className="btn-glass btn-primary"
+                onClick={() => void executeCloseSession(true)}
+              >
+                <Lock size={13} /> Close &amp; Lock Endpoint
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <MfaChallengeModal
         isOpen={elevateMfaOpen}

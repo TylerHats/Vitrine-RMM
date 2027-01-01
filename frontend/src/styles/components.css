@@ -599,6 +599,7 @@
   justify-content: center;
   z-index: 100;
   padding: 1.5rem;
+  overscroll-behavior: contain;
   animation: fadeIn 0.2s ease;
 }
 
@@ -942,6 +943,7 @@
   justify-content: center;
   z-index: 100;
   padding: 1.5rem;
+  overscroll-behavior: contain;
   animation: fadeIn 0.2s ease;
 }
 

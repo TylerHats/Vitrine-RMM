@@ -755,6 +755,24 @@ class WinMediaSessionManager {
   HWND lastGhostRClickOwner = nullptr;
   uint64_t lastGhostInputTick = 0;
   std::unordered_set<HWND> ghostRepositionedMenus;
+  volatile LONG ghostClearPending = 0;
+  int lastHoveredMenuIdx = -1;
+  struct GhostUiaClickReq {
+    bool pending = false;
+    int px = 0;
+    int py = 0;
+    HWND topHit = nullptr;
+    HWND child = nullptr;
+    int cx = 0;
+    int cy = 0;
+    bool sendWin32Fallback = false;
+  };
+  CRITICAL_SECTION ghostUiaCs{};
+  bool ghostUiaCsInit = false;
+  HANDLE hGhostUiaEvent = nullptr;
+  HANDLE hGhostUiaThread = nullptr;
+  volatile LONG ghostUiaStopFlag = 0;
+  GhostUiaClickReq ghostUiaPending{};
   IUIAutomation* ghostUia = nullptr;
   bool ghostComInit = false;
   struct GhostWindowAction {
@@ -860,6 +878,118 @@ class WinMediaSessionManager {
       }
     }
     CloseClipboard();
+  }
+
+  static std::string getWinClipboardUtf8() {
+    if (!OpenClipboard(nullptr)) return "";
+    std::string out;
+    HANDLE hData = GetClipboardData(CF_UNICODETEXT);
+    if (hData) {
+      const wchar_t* w = static_cast<const wchar_t*>(GlobalLock(hData));
+      if (w) {
+        out = wideToUtf8(std::wstring(w));
+        GlobalUnlock(hData);
+      }
+    }
+    CloseClipboard();
+    if (out.size() > 65536) out.resize(65536);
+    return out;
+  }
+
+  static DWORD WINAPI ghostUiaWorkerProc(LPVOID param) {
+    auto* self = static_cast<WinMediaSessionManager*>(param);
+    if (!self || !self->hGhostDesk) return 0;
+    SetThreadDesktop(self->hGhostDesk);
+    HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    bool comOk = SUCCEEDED(hrCom);
+    IUIAutomation* uia = nullptr;
+    if (hrCom == S_OK || hrCom == S_FALSE || hrCom == RPC_E_CHANGED_MODE) {
+      CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, reinterpret_cast<void**>(&uia));
+    }
+    auto invokeAt = [&](int px, int py) -> bool {
+      if (!uia) return false;
+      POINT pt{ px, py };
+      IUIAutomationElement* elem = nullptr;
+      if (FAILED(uia->ElementFromPoint(pt, &elem)) || !elem) return false;
+      CONTROLTYPEID ctype = 0;
+      if (SUCCEEDED(elem->get_CurrentControlType(&ctype))) {
+        if (ctype == UIA_EditControlTypeId || ctype == UIA_DocumentControlTypeId) {
+          elem->Release();
+          return false;
+        }
+      }
+      IUIAutomationTreeWalker* walker = nullptr;
+      uia->get_ControlViewWalker(&walker);
+      bool handled = false;
+      IUIAutomationElement* cur = elem;
+      cur->AddRef();
+      for (int depth = 0; depth < 5 && cur && !handled; ++depth) {
+        CONTROLTYPEID curType = 0;
+        cur->get_CurrentControlType(&curType);
+        if (curType == UIA_EditControlTypeId || curType == UIA_DocumentControlTypeId) break;
+        IUIAutomationExpandCollapsePattern* ec = nullptr;
+        if (SUCCEEDED(cur->GetCurrentPatternAs(UIA_ExpandCollapsePatternId, IID_IUIAutomationExpandCollapsePattern, reinterpret_cast<void**>(&ec))) && ec) {
+          ExpandCollapseState st = ExpandCollapseState_Collapsed;
+          if (SUCCEEDED(ec->get_CurrentExpandCollapseState(&st))) {
+            handled = (st == ExpandCollapseState_Expanded) ? SUCCEEDED(ec->Collapse()) : SUCCEEDED(ec->Expand());
+          }
+          ec->Release();
+          if (handled) break;
+        }
+        IUIAutomationInvokePattern* inv = nullptr;
+        if (SUCCEEDED(cur->GetCurrentPatternAs(UIA_InvokePatternId, IID_IUIAutomationInvokePattern, reinterpret_cast<void**>(&inv))) && inv) {
+          handled = SUCCEEDED(inv->Invoke());
+          inv->Release();
+          if (handled) break;
+        }
+        IUIAutomationSelectionItemPattern* sel = nullptr;
+        if (SUCCEEDED(cur->GetCurrentPatternAs(UIA_SelectionItemPatternId, IID_IUIAutomationSelectionItemPattern, reinterpret_cast<void**>(&sel))) && sel) {
+          if (curType == UIA_TabItemControlTypeId || curType == UIA_ListItemControlTypeId || curType == UIA_TreeItemControlTypeId) {
+            handled = SUCCEEDED(sel->Select());
+          }
+          sel->Release();
+          if (handled) break;
+        }
+        IUIAutomationTogglePattern* tog = nullptr;
+        if (SUCCEEDED(cur->GetCurrentPatternAs(UIA_TogglePatternId, IID_IUIAutomationTogglePattern, reinterpret_cast<void**>(&tog))) && tog) {
+          handled = SUCCEEDED(tog->Toggle());
+          tog->Release();
+          if (handled) break;
+        }
+        if (!walker) break;
+        IUIAutomationElement* parent = nullptr;
+        if (FAILED(walker->GetParentElement(cur, &parent)) || !parent) break;
+        cur->Release();
+        cur = parent;
+      }
+      if (cur) cur->Release();
+      if (walker) walker->Release();
+      elem->Release();
+      return handled;
+    };
+    while (InterlockedCompareExchange(&self->ghostUiaStopFlag, 0, 0) == 0) {
+      if (self->hGhostUiaEvent) WaitForSingleObject(self->hGhostUiaEvent, 250);
+      if (InterlockedCompareExchange(&self->ghostUiaStopFlag, 0, 0) != 0) break;
+      GhostUiaClickReq req{};
+      if (!self->ghostUiaCsInit) continue;
+      EnterCriticalSection(&self->ghostUiaCs);
+      if (self->ghostUiaPending.pending) {
+        req = self->ghostUiaPending;
+        self->ghostUiaPending.pending = false;
+      }
+      LeaveCriticalSection(&self->ghostUiaCs);
+      if (!req.pending) continue;
+      bool didUia = invokeAt(req.px, req.py);
+      if (!didUia && req.sendWin32Fallback && req.child && IsWindow(req.child)) {
+        LPARAM lp = MAKELPARAM(req.cx, req.cy);
+        PostMessageW(req.child, WM_MOUSEMOVE, 0, lp);
+        PostMessageW(req.child, WM_LBUTTONDOWN, MK_LBUTTON, lp);
+        PostMessageW(req.child, WM_LBUTTONUP, 0, lp);
+      }
+    }
+    if (uia) uia->Release();
+    if (comOk) CoUninitialize();
+    return 0;
   }
 
   static bool pipeWriteAll(HANDLE h, HANDLE stopEv, const void* data, DWORD len, DWORD timeoutMs = 1500) {
@@ -1167,6 +1297,18 @@ class WinMediaSessionManager {
     return out;
   }
 
+  void sendControlJson(const std::string& json) {
+    if (hDirectPipeUp != INVALID_HANDLE_VALUE) {
+      if (!pipeSendPacket(hDirectPipeUp, 2, json.data(), static_cast<uint32_t>(json.size()))) {
+        InterlockedExchange(&pipeClosedFlag, 1);
+      }
+      return;
+    }
+    if (wsPtr && wsPtr->isConnected()) {
+      wsPtr->sendText(json);
+    }
+  }
+
   void postStatus(
       const std::string& sid,
       const std::string& state,
@@ -1320,14 +1462,8 @@ class WinMediaSessionManager {
     } else {
       if (hThread) {
         if (WaitForSingleObject(hThread, 3000) == WAIT_TIMEOUT) {
-          // Force-terminate Ghost children if PrintWindow/SendMessageTimeout on Ghost desktop is hung
-          EnterCriticalSection(&cs);
-          if (hGhostJob) TerminateJobObject(hGhostJob, 0);
-          for (auto& ch : ghostChildren) {
-            if (ch.hProc) TerminateProcess(ch.hProc, 0);
-          }
-          LeaveCriticalSection(&cs);
-          WaitForSingleObject(hThread, INFINITE);
+          // Persistent Ghost apps must survive session disconnect; keep waiting cleanly without killing them.
+          WaitForSingleObject(hThread, 5000);
         }
         CloseHandle(hThread);
         hThread = nullptr;
@@ -1444,6 +1580,21 @@ class WinMediaSessionManager {
       EnterCriticalSection(&cs);
       pendingLaunches.push_back(cmd);
       LeaveCriticalSection(&cs);
+      if (hWakeEvent) SetEvent(hWakeEvent);
+      return;
+    }
+    if (mtype == "ghost_clear") {
+      InterlockedExchange(&ghostClearPending, 1L);
+      if (hWakeEvent) SetEvent(hWakeEvent);
+      return;
+    }
+    if (mtype == "media_clipboard_pull") {
+      InboundMediaEvent ev;
+      ev.kind = "clipboard_pull";
+      EnterCriticalSection(&cs);
+      if (inputQueue.size() < 256) inputQueue.push_back(std::move(ev));
+      LeaveCriticalSection(&cs);
+      if (mode != "ghost" && hInputEvent) SetEvent(hInputEvent);
       if (hWakeEvent) SetEvent(hWakeEvent);
       return;
     }
@@ -1722,13 +1873,12 @@ class WinMediaSessionManager {
     childrenToClose.swap(ghostChildren);
     LeaveCriticalSection(&cs);
 
+    // Keep persistent Ghost desktop processes alive across reconnects; only close handles.
     if (jobToClose) {
-      TerminateJobObject(jobToClose, 0);
       CloseHandle(jobToClose);
     }
     for (auto& ch : childrenToClose) {
       if (ch.hProc) {
-        TerminateProcess(ch.hProc, 0);
         CloseHandle(ch.hProc);
       }
     }
@@ -1791,8 +1941,8 @@ class WinMediaSessionManager {
       wchar_t winDir[MAX_PATH]{};
       UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
       std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      // /separate opens a standalone File Explorer window at This PC without starting the desktop shell
-      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
+      // /n,/separate opens a standalone File Explorer window reliably on Win11 without starting Progman
+      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /n,/separate,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
     }
     if (cLow == "mmc" || cLow == "mmc.exe") {
       return L"\"" + getSystemBinaryPath(L"mmc.exe") + L"\"";
@@ -1801,8 +1951,8 @@ class WinMediaSessionManager {
       wchar_t winDir[MAX_PATH]{};
       UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
       std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      // Launch Control Panel via standalone explorer /separate so it opens cleanly on Win11 without Progman
-      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate,::{26EE0668-A00A-44D7-9371-BEB064C98683}";
+      // Launch Control Panel via standalone explorer /n,/separate so it works reliably across repeated sessions
+      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /n,/separate,::{26EE0668-A00A-44D7-9371-BEB064C98683}";
     }
     if (cLow == "msiexec" || cLow == "msiexec.exe") {
       return L"\"" + getSystemBinaryPath(L"msiexec.exe") + L"\"";
@@ -1859,22 +2009,9 @@ class WinMediaSessionManager {
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_SHOWNORMAL;
     PROCESS_INFORMATION pi{};
-    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE | CREATE_SUSPENDED, nullptr, sysDirStr.c_str(), &si, &pi)) {
-      if (InterlockedCompareExchange(&stopFlag, 0, 0) != 0) {
-        TerminateProcess(pi.hProcess, 0);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        return;
-      }
-      if (jobHandle) AssignProcessToJobObject(jobHandle, pi.hProcess);
-      ResumeThread(pi.hThread);
+    if (CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP, nullptr, sysDirStr.c_str(), &si, &pi)) {
       CloseHandle(pi.hThread);
-      GhostChildInfo info;
-      info.pid = pi.dwProcessId;
-      info.hProc = pi.hProcess;
-      EnterCriticalSection(&cs);
-      ghostChildren.push_back(info);
-      LeaveCriticalSection(&cs);
+      CloseHandle(pi.hProcess);
     }
   }
 
@@ -2033,6 +2170,13 @@ class WinMediaSessionManager {
       int srcH) {
     if (ev.kind == "clipboard" && !ev.text.empty()) {
       setWinClipboardUtf8(ev.text);
+      return;
+    }
+    if (ev.kind == "clipboard_pull") {
+      std::string clip = getWinClipboardUtf8();
+      sendControlJson(
+          "{\"type\":\"media_clipboard\",\"sessionId\":\"" + jsonEscape(activeSessionId) +
+          "\",\"explicitPull\":true,\"text\":\"" + jsonEscape(clip) + "\"}");
       return;
     }
     if (ev.kind == "combo") {
@@ -2537,6 +2681,13 @@ class WinMediaSessionManager {
       setWinClipboardUtf8(ev.text);
       return;
     }
+    if (ev.kind == "clipboard_pull") {
+      std::string clip = getWinClipboardUtf8();
+      sendControlJson(
+          "{\"type\":\"media_clipboard\",\"sessionId\":\"" + jsonEscape(activeSessionId) +
+          "\",\"explicitPull\":true,\"text\":\"" + jsonEscape(clip) + "\"}");
+      return;
+    }
 
     int px = (outW > 0 && canvasW > 0) ? (ev.x * canvasW) / outW : ev.x;
     int py = (outH > 0 && canvasH > 0) ? (ev.y * canvasH) / outH : ev.y;
@@ -2630,11 +2781,13 @@ class WinMediaSessionManager {
         MapWindowPoints(HWND_DESKTOP, topHit, &mpt, 1);
         LPARAM mlp = MAKELPARAM(mpt.x, mpt.y);
         if (ev.kind == "mouse_move") {
-          if (itemIdx >= 0) {
+          if (itemIdx >= 0 && itemIdx != lastHoveredMenuIdx) {
+            lastHoveredMenuIdx = itemIdx;
             SendMessageTimeoutW(topHit, 0x01E5, static_cast<WPARAM>(itemIdx), 0, SMTO_ABORTIFHUNG, 40, nullptr); // MN_SELECTITEM
           }
           PostMessageW(topHit, WM_MOUSEMOVE, 0, mlp);
         } else if (ev.kind == "mouse_down" && ev.button != "right" && ev.button != "middle") {
+          lastHoveredMenuIdx = -1;
           if (itemIdx >= 0) {
             SendMessageTimeoutW(topHit, 0x01E5, static_cast<WPARAM>(itemIdx), 0, SMTO_ABORTIFHUNG, 50, nullptr); // MN_SELECTITEM
             PostMessageW(topHit, WM_KEYDOWN, VK_RETURN, 1);
@@ -2739,13 +2892,30 @@ class WinMediaSessionManager {
         } else if (ev.button == "middle") {
           PostMessageW(child, msg, wp, lp);
         } else {
-          // Try UI Automation for XAML Islands / DirectUI controls (Task Manager, Control Panel, Notepad menus)
+          // Prime hover-aware controls so single-clicking works immediately
+          PostMessageW(child, WM_MOUSEMOVE, 0, lp);
+
           wchar_t childCls[64]{};
           GetClassNameW(child, childCls, 63);
-          if (isGhostUiaCandidateClass(childCls) || isGhostUiaCandidateClass(topCls)) {
-            if (tryGhostUiaInvokeAtPoint(px, py)) {
-              return;
-            }
+          bool isPureXaml =
+              _wcsicmp(childCls, L"DesktopWindowXamlSource") == 0 ||
+              _wcsicmp(childCls, L"Windows.UI.Input.InputSite.WindowClass") == 0 ||
+              _wcsicmp(childCls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
+              _wcsicmp(topCls, L"TaskManagerWindow") == 0 ||
+              _wcsicmp(topCls, L"Notepad") == 0;
+          bool isDirectUi = (_wcsicmp(childCls, L"DirectUIHWND") == 0 || _wcsicmp(topCls, L"CabinetWClass") == 0);
+          if (isPureXaml && hGhostUiaThread && ghostUiaCsInit && hGhostUiaEvent) {
+            EnterCriticalSection(&ghostUiaCs);
+            ghostUiaPending = GhostUiaClickReq{ true, px, py, topHit, child, cpt.x, cpt.y, true };
+            LeaveCriticalSection(&ghostUiaCs);
+            SetEvent(hGhostUiaEvent);
+            return;
+          }
+          if (isDirectUi && hGhostUiaThread && ghostUiaCsInit && hGhostUiaEvent) {
+            EnterCriticalSection(&ghostUiaCs);
+            ghostUiaPending = GhostUiaClickReq{ true, px, py, topHit, child, cpt.x, cpt.y, false };
+            LeaveCriticalSection(&ghostUiaCs);
+            SetEvent(hGhostUiaEvent);
           }
 
           uint64_t nowTick = GetTickCount64();
@@ -3043,29 +3213,41 @@ class WinMediaSessionManager {
     };
 
     if (isGhost) {
-      ghostDeskShortName = utf8ToWide(ghostTag);
-      ghostDeskFullName = L"WinSta0\\" + ghostDeskShortName;
-      hGhostDesk = CreateDesktopW(ghostDeskShortName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+      ghostDeskShortName = L"VitrineGhost";
+      ghostDeskFullName = L"WinSta0\\VitrineGhost";
+      hGhostDesk = OpenDesktopW(ghostDeskShortName.c_str(), 0, FALSE, GENERIC_ALL);
+      bool reopenedExisting = (hGhostDesk != nullptr);
+      if (!hGhostDesk) {
+        hGhostDesk = CreateDesktopW(ghostDeskShortName.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+      }
       if (!hGhostDesk) {
         InterlockedExchange(&fatalErrorFlag, 1);
-        postStatus(activeSessionId, "error", "Failed to create isolated Win32 Ghost desktop (CreateDesktopW)");
+        postStatus(activeSessionId, "error", "Failed to create/open persistent Win32 Ghost desktop");
         return;
       }
       if (!SetThreadDesktop(hGhostDesk)) {
         InterlockedExchange(&fatalErrorFlag, 1);
-        postStatus(activeSessionId, "error", "Failed to bind worker thread to isolated Ghost desktop");
+        postStatus(activeSessionId, "error", "Failed to bind worker thread to persistent Ghost desktop");
         return;
       }
       enableDpiAwareness();
-      HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-      ghostComInit = SUCCEEDED(hrCom);
-      if (hrCom == S_OK || hrCom == S_FALSE || hrCom == RPC_E_CHANGED_MODE) {
-        IUIAutomation* pUia = nullptr;
-        if (SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER, IID_IUIAutomation, reinterpret_cast<void**>(&pUia)))) {
-          ghostUia = pUia;
+      if (reopenedExisting) {
+        GhostCombinedEnumCtx existCtx{};
+        EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&existCtx));
+        if (!existCtx.taskbarHwnds.empty()) {
+          EnterCriticalSection(&cs);
+          launchDefaultPending = false;
+          LeaveCriticalSection(&cs);
         }
       }
-      postStatus(activeSessionId, "active", "Isolated Win32 Ghost Desktop active (CreateDesktopW)", ghostTag);
+      if (!ghostUiaCsInit) {
+        InitializeCriticalSection(&ghostUiaCs);
+        ghostUiaCsInit = true;
+      }
+      InterlockedExchange(&ghostUiaStopFlag, 0);
+      if (!hGhostUiaEvent) hGhostUiaEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+      hGhostUiaThread = CreateThread(nullptr, 0, ghostUiaWorkerProc, this, 0, nullptr);
+      postStatus(activeSessionId, "active", "Persistent Win32 Ghost Desktop active (VitrineGhost)", "VitrineGhost");
     } else {
       // Bind to the active input desktop BEFORE any User32/GDI/DPI call so Winlogon/Default is selected cleanly
       HDESK hInitDesk = openCurrentInputDesktop();
@@ -3222,6 +3404,27 @@ class WinMediaSessionManager {
         if (ghostBgBrush) FillRect(s.dc, &fillRc, ghostBgBrush);
       }
       return s;
+    };
+
+    HDC printScratchDc = nullptr;
+    HBITMAP printScratchBmp = nullptr;
+    HGDIOBJ printScratchOld = nullptr;
+    int printScratchW = 0, printScratchH = 0;
+    auto ensurePrintScratch = [&](int ww, int wh) -> bool {
+      if (ww <= 0 || wh <= 0 || !memDc) return false;
+      if (!printScratchDc) printScratchDc = CreateCompatibleDC(memDc);
+      if (!printScratchDc) return false;
+      if (printScratchBmp && printScratchW >= ww && printScratchH >= wh) return true;
+      if (printScratchOld) { SelectObject(printScratchDc, printScratchOld); printScratchOld = nullptr; }
+      if (printScratchBmp) { DeleteObject(printScratchBmp); printScratchBmp = nullptr; }
+      HDC scr = GetDC(nullptr);
+      printScratchBmp = CreateCompatibleBitmap(scr ? scr : memDc, ww, wh);
+      if (scr) ReleaseDC(nullptr, scr);
+      if (!printScratchBmp) return false;
+      printScratchOld = SelectObject(printScratchDc, printScratchBmp);
+      printScratchW = ww;
+      printScratchH = wh;
+      return true;
     };
 
     WinHighResTimerGuard timerGuard;
@@ -3631,6 +3834,44 @@ class WinMediaSessionManager {
         int outW = (curMaxWidth >= 1920) ? 1920 : 1280;
         int outH = (curMaxWidth >= 1920) ? 1080 : 720;
         if (ensureDib(outW, outH)) {
+          if (InterlockedExchange(&ghostClearPending, 0L) != 0) {
+            std::unordered_set<DWORD> ghostPids;
+            DWORD myPid = GetCurrentProcessId();
+            GhostCombinedEnumCtx clrCtx{};
+            EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&clrCtx));
+            for (HWND hw : clrCtx.renderHwnds) {
+              DWORD wp = 0;
+              GetWindowThreadProcessId(hw, &wp);
+              if (wp && wp != myPid) ghostPids.insert(wp);
+              PostMessageW(hw, WM_CLOSE, 0, 0);
+            }
+            for (HWND hw : clrCtx.taskbarHwnds) {
+              DWORD wp = 0;
+              GetWindowThreadProcessId(hw, &wp);
+              if (wp && wp != myPid) ghostPids.insert(wp);
+              PostMessageW(hw, WM_CLOSE, 0, 0);
+            }
+            if (!ghostPids.empty()) {
+              sleepInterruptible(250);
+              for (DWORD wp : ghostPids) {
+                HANDLE hp = OpenProcess(PROCESS_TERMINATE, FALSE, wp);
+                if (hp) {
+                  TerminateProcess(hp, 0);
+                  CloseHandle(hp);
+                }
+              }
+            }
+            for (auto& kv : ghostWinCache) releaseGhostSurface(kv.second);
+            ghostWinCache.clear();
+            ghostRepositionedMenus.clear();
+            ghostFocusHwnd = nullptr;
+            ghostActiveTopHwnd = nullptr;
+            lastHoveredMenuIdx = -1;
+            lastGhostWindowsJson = "[]";
+            postStatus(activeSessionId, "active", "Persistent Win32 Ghost Desktop cleared", "VitrineGhost", "", -2, "[]");
+            InterlockedExchange(&forceKeyFrame, 1);
+          }
+
           GhostCombinedEnumCtx combinedCtx{};
           EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&combinedCtx));
 
@@ -3739,27 +3980,6 @@ class WinMediaSessionManager {
             }
           }
 
-          static HDC s_printScratchDc = nullptr;
-          static HBITMAP s_printScratchBmp = nullptr;
-          static HGDIOBJ s_printScratchOld = nullptr;
-          static int s_printScratchW = 0, s_printScratchH = 0;
-          auto ensurePrintScratch = [&](int ww, int wh) -> bool {
-            if (ww <= 0 || wh <= 0) return false;
-            if (!s_printScratchDc) s_printScratchDc = CreateCompatibleDC(memDc);
-            if (!s_printScratchDc) return false;
-            if (s_printScratchBmp && s_printScratchW >= ww && s_printScratchH >= wh) return true;
-            if (s_printScratchOld) { SelectObject(s_printScratchDc, s_printScratchOld); s_printScratchOld = nullptr; }
-            if (s_printScratchBmp) { DeleteObject(s_printScratchBmp); s_printScratchBmp = nullptr; }
-            HDC scr = GetDC(nullptr);
-            s_printScratchBmp = CreateCompatibleBitmap(scr ? scr : memDc, ww, wh);
-            if (scr) ReleaseDC(nullptr, scr);
-            if (!s_printScratchBmp) return false;
-            s_printScratchOld = SelectObject(s_printScratchDc, s_printScratchBmp);
-            s_printScratchW = ww;
-            s_printScratchH = wh;
-            return true;
-          };
-
           bool inputActiveRecently = (lastGhostInputTick > 0 && loopStart >= lastGhostInputTick && (loopStart - lastGhostInputTick) < 600ULL);
 
           // Composite windows back-to-front using per-window cached surfaces so background
@@ -3778,6 +3998,12 @@ class WinMediaSessionManager {
             GetClassNameW(hw, cls, 63);
             bool isMenu = (_wcsicmp(cls, L"#32768") == 0);
             bool isPopup = isMenu || isGhostPopupOrMenuClass(cls);
+            bool isClassicWin32 =
+                isMenu ||
+                _wcsicmp(cls, L"#32770") == 0 ||
+                _wcsicmp(cls, L"MMCMainFrame") == 0 ||
+                _wcsicmp(cls, L"RegEdit_RegEdit") == 0 ||
+                _wcsicmp(cls, L"ConsoleWindowClass") == 0;
 
             // Auto-reposition context menus that appeared at (0,0) on an inactive Ghost desktop
             if (isMenu && ghostRepositionedMenus.find(hw) == ghostRepositionedMenus.end() &&
@@ -3803,13 +4029,15 @@ class WinMediaSessionManager {
                 : 999999ULL;
 
             bool shouldRefresh = false;
-            if (!surf.valid || hadNonMoveInput) {
+            if (!surf.valid) {
+              shouldRefresh = true;
+            } else if (hadNonMoveInput && isInteractiveTop) {
               shouldRefresh = true;
             } else if (isPopup) {
-              shouldRefresh = ageMs >= (inputActiveRecently ? 65ULL : 160ULL);
+              shouldRefresh = ageMs >= (inputActiveRecently ? 80ULL : 250ULL);
             } else if (isInteractiveTop) {
-              shouldRefresh = ageMs >= (inputActiveRecently ? 45ULL : 180ULL);
-            } else if (!didBgRefreshThisFrame && ageMs >= 300ULL) {
+              shouldRefresh = ageMs >= (inputActiveRecently ? 55ULL : 350ULL);
+            } else if (!didBgRefreshThisFrame && ageMs >= 450ULL) {
               size_t uIdx = static_cast<size_t>(idx);
               if (uIdx >= bgStartIdx || gctxHwnds.size() <= 2) {
                 shouldRefresh = true;
@@ -3819,9 +4047,9 @@ class WinMediaSessionManager {
             }
 
             if (shouldRefresh) {
-              HDC dstPrint = ensurePrintScratch(ww, wh) ? s_printScratchDc : surf.dc;
+              HDC dstPrint = ensurePrintScratch(ww, wh) ? printScratchDc : surf.dc;
               bool printed = false;
-              if (isMenu) {
+              if (isClassicWin32) {
                 printed = (PrintWindow(hw, dstPrint, 0) != FALSE);
                 if (!printed) printed = (PrintWindow(hw, dstPrint, PW_RENDERFULLCONTENT) != FALSE);
               } else {
@@ -3909,6 +4137,23 @@ class WinMediaSessionManager {
       hInputThread = nullptr;
     }
 
+    if (hGhostUiaThread) {
+      InterlockedExchange(&ghostUiaStopFlag, 1);
+      if (hGhostUiaEvent) SetEvent(hGhostUiaEvent);
+      WaitForSingleObject(hGhostUiaThread, 1500);
+      CloseHandle(hGhostUiaThread);
+      hGhostUiaThread = nullptr;
+    }
+    if (hGhostUiaEvent) {
+      CloseHandle(hGhostUiaEvent);
+      hGhostUiaEvent = nullptr;
+    }
+    if (printScratchDc && printScratchOld) {
+      SelectObject(printScratchDc, printScratchOld);
+      printScratchOld = nullptr;
+    }
+    if (printScratchBmp) { DeleteObject(printScratchBmp); printScratchBmp = nullptr; }
+    if (printScratchDc) { DeleteDC(printScratchDc); printScratchDc = nullptr; }
     for (auto& kv : ghostWinCache) {
       releaseGhostSurface(kv.second);
     }

@@ -2674,6 +2674,217 @@ fi
     return { success: true, cancelled: true };
   });
 
+  const purgeUnenrolledImportedDevice = (
+    deviceId: string,
+    actorUsername: string,
+    auditAction: string,
+    auditDetail: string
+  ): { ok: true; hostname: string; tenantId: string } | { ok: false; statusCode: number; error: string } => {
+    const dev = db
+      .prepare(
+        `SELECT id, hostname, tenant_id, mesh_node_id, COALESCE(companion_installed, 0) AS companion_installed
+         FROM devices
+         WHERE id = ?`
+      )
+      .get(deviceId) as { id: string; hostname: string; tenant_id: string; mesh_node_id?: string | null; companion_installed?: number } | undefined;
+    if (!dev) {
+      return { ok: false, statusCode: 404, error: 'Device not found.' };
+    }
+    const meshNode = String(dev.mesh_node_id || '').trim();
+    const hasLegacyAgent = Boolean(meshNode && !meshNode.startsWith('native-migrated-'));
+    if (!hasLegacyAgent || Number(dev.companion_installed || 0) === 1 || agentSocketHub.isConnected(deviceId)) {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'Cannot remove an endpoint that already has a deployed or verified Vitrine agent.'
+      };
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM mesh_migration_queue WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM remote_consent_requests WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM shadow_it_detections WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM device_banner_acks WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM alert_incidents WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM maintenance_windows WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM script_executions WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM remediation_logs WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM network_topology_links WHERE source_device_id = ? OR discovered_via_relay_id = ?').run(deviceId, deviceId);
+      db.prepare('DELETE FROM session_recordings WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM device_backup_jobs WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM software_deployments WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM agent_tasks WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM chat_messages WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM custom_field_values WHERE entity_id = ?').run(deviceId);
+      db.prepare('DELETE FROM patches WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM laps_vault WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM oem_warranties WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM hardware_history WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM network_history WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM software_inventory WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM device_notes WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM device_telemetry_history WHERE device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM itflow_asset_links WHERE device_id = ?').run(deviceId);
+      db.prepare("DELETE FROM policies WHERE tier = 'device' AND target_id = ?").run(deviceId);
+      db.prepare('UPDATE psa_tickets SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      db.prepare('UPDATE documentation_articles SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      db.prepare('UPDATE quicksupport_sessions SET device_id = NULL WHERE device_id = ?').run(deviceId);
+      db.prepare('UPDATE installer_audit_log SET redeemed_device_id = NULL WHERE redeemed_device_id = ?').run(deviceId);
+      db.prepare('UPDATE virtualization_hosts SET linked_device_id = NULL WHERE linked_device_id = ?').run(deviceId);
+      db.prepare('DELETE FROM devices WHERE id = ?').run(deviceId);
+      db.prepare(
+        "UPDATE tenants SET device_count = (SELECT COUNT(*) FROM devices WHERE tenant_id = tenants.id AND COALESCE(lifecycle_state, 'active') = 'active') WHERE id = ?"
+      ).run(dev.tenant_id);
+      db.prepare(
+        `INSERT INTO audit_logs (id, username, device_id, action, details)
+         VALUES (?, ?, ?, ?, ?)`
+      ).run(`aud-migdel-${crypto.randomUUID().slice(0, 8)}`, actorUsername, deviceId, auditAction, auditDetail);
+    })();
+
+    if (!meshBridge.hasPendingMigrationQueue()) {
+      meshBridge.stopMigrationQueueMonitor();
+    }
+    return { ok: true, hostname: dev.hostname, tenantId: dev.tenant_id };
+  };
+
+  server.delete('/api/migrations/meshcentral/imported/:deviceId', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const { deviceId } = request.params as { deviceId: string };
+    const actor = getActorUsername(request);
+    const res = purgeUnenrolledImportedDevice(
+      deviceId,
+      actor,
+      'Imported MeshCentral Endpoint Removed',
+      `Removed imported MeshCentral endpoint ${deviceId} (and cancelled any pending deployment).`
+    );
+    if (!res.ok) {
+      return reply.code(res.statusCode).send({ success: false, error: res.error });
+    }
+    return { success: true, removed: true, deviceId, hostname: res.hostname };
+  });
+
+  const loadMeshCredsForAction = (body: { url?: string; apiToken?: string; allowSelfSigned?: boolean }) => {
+    const saved = (db
+      .prepare('SELECT meshcentral_url, meshcentral_api_token, meshcentral_allow_self_signed FROM settings WHERE id = 1')
+      .get() || {}) as { meshcentral_url?: string; meshcentral_api_token?: string; meshcentral_allow_self_signed?: number };
+    const rawUrl = String(body.url || saved.meshcentral_url || '').trim();
+    let plainToken = String(body.apiToken || '').trim();
+    if (!plainToken && saved.meshcentral_api_token) {
+      plainToken = decryptVaultSecret(String(saved.meshcentral_api_token));
+    }
+    const allowSelfSigned =
+      body.allowSelfSigned !== undefined ? Boolean(body.allowSelfSigned) : Boolean(saved.meshcentral_allow_self_signed);
+    return { rawUrl, plainToken, allowSelfSigned };
+  };
+
+  server.post('/api/migrations/meshcentral/refresh-status', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as { url?: string; apiToken?: string; allowSelfSigned?: boolean };
+    const { rawUrl, plainToken, allowSelfSigned } = loadMeshCredsForAction(b);
+    if (!rawUrl) {
+      return reply.code(400).send({ success: false, error: 'MeshCentral URL is required.' });
+    }
+    const report = await meshBridge.discoverServerResources({ url: rawUrl, apiToken: plainToken, allowSelfSigned });
+    if (!report.reachable || !report.authenticated) {
+      return reply.code(400).send({ success: false, error: report.error || 'Unable to reach MeshCentral.' });
+    }
+
+    const agents = report.agents || [];
+    const syncRes = meshBridge.syncDiscoveredOnlineStates(agents);
+    const liveNodeIds = new Set(agents.map((a) => String(a.nodeId || '').trim()).filter(Boolean));
+    const importedRows = db
+      .prepare(
+        `SELECT id, mesh_node_id
+         FROM devices
+         WHERE COALESCE(lifecycle_state, 'active') = 'active'
+           AND mesh_node_id IS NOT NULL AND TRIM(mesh_node_id) != ''
+           AND mesh_node_id NOT LIKE 'native-migrated-%'
+           AND COALESCE(companion_installed, 0) = 0`
+      )
+      .all() as Array<{ id: string; mesh_node_id: string }>;
+    const staleCount = importedRows.filter((r) => !liveNodeIds.has(String(r.mesh_node_id || '').trim())).length;
+
+    let triggeredQueueCount = 0;
+    if (meshBridge.hasPendingMigrationQueue()) {
+      if (!meshBridge.getStatus().connected) {
+        await meshBridge.reconnectAndWait(3500);
+      }
+      triggeredQueueCount = await meshBridge.processQueuedMigrations();
+    }
+
+    return {
+      success: true,
+      totalDiscovered: agents.length,
+      onlineCount: syncRes.onlineCount,
+      offlineCount: syncRes.offlineCount,
+      updatedCount: syncRes.updatedCount,
+      staleCount,
+      triggeredQueueCount
+    };
+  });
+
+  server.post('/api/migrations/meshcentral/resync', async (request: any, reply: any) => {
+    if (!isSuperAdminRole(request.auth?.user?.role)) {
+      return reply.code(403).send({ error: 'Super Admin role required' });
+    }
+    const b = (request.body || {}) as { url?: string; apiToken?: string; allowSelfSigned?: boolean };
+    const { rawUrl, plainToken, allowSelfSigned } = loadMeshCredsForAction(b);
+    if (!rawUrl) {
+      return reply.code(400).send({ success: false, error: 'MeshCentral URL is required.' });
+    }
+    const report = await meshBridge.discoverServerResources({ url: rawUrl, apiToken: plainToken, allowSelfSigned });
+    if (!report.reachable || !report.authenticated) {
+      return reply.code(400).send({ success: false, error: report.error || 'Unable to reach MeshCentral to resync.' });
+    }
+
+    const agents = report.agents || [];
+    const syncRes = meshBridge.syncDiscoveredOnlineStates(agents);
+    const liveNodeIds = new Set(agents.map((a) => String(a.nodeId || '').trim()).filter(Boolean));
+    const importedRows = db
+      .prepare(
+        `SELECT id, hostname, mesh_node_id, tenant_id
+         FROM devices
+         WHERE COALESCE(lifecycle_state, 'active') = 'active'
+           AND mesh_node_id IS NOT NULL AND TRIM(mesh_node_id) != ''
+           AND mesh_node_id NOT LIKE 'native-migrated-%'
+           AND COALESCE(companion_installed, 0) = 0`
+      )
+      .all() as Array<{ id: string; hostname: string; mesh_node_id: string; tenant_id: string }>;
+
+    const actor = getActorUsername(request);
+    const removedDeviceIds: string[] = [];
+    const removedHostnames: string[] = [];
+    for (const row of importedRows) {
+      const nid = String(row.mesh_node_id || '').trim();
+      if (liveNodeIds.has(nid)) continue;
+      if (agentSocketHub.isConnected(row.id)) continue;
+      const purged = purgeUnenrolledImportedDevice(
+        row.id,
+        actor,
+        'Stale MeshCentral Endpoint Pruned on Resync',
+        `Removed stale imported endpoint ${row.hostname} (${nid}) because it no longer exists in MeshCentral.`
+      );
+      if (purged.ok) {
+        removedDeviceIds.push(row.id);
+        removedHostnames.push(row.hostname || row.id);
+      }
+    }
+
+    return {
+      success: true,
+      removedCount: removedDeviceIds.length,
+      removedDeviceIds,
+      removedHostnames,
+      onlineCount: syncRes.onlineCount,
+      offlineCount: syncRes.offlineCount,
+      totalDiscovered: agents.length
+    };
+  });
+
   // ============================================================================
   // JIT Eligible Non-Admin Users & CIS Benchmark Clear
   // ============================================================================
@@ -3188,7 +3399,7 @@ fi
       try {
         const parsed = JSON.parse(rawJson);
         if (!parsed || typeof parsed !== 'object') return out;
-        for (const key of ['targetVersion', 'name', 'scriptName', 'packageName', 'title'] as const) {
+        for (const key of ['targetVersion', 'channel', 'commit', 'releaseTag', 'name', 'scriptName', 'packageName', 'title'] as const) {
           const val = (parsed as Record<string, unknown>)[key];
           if (typeof val === 'string' && val.trim()) {
             out[key] = val.trim().slice(0, 120);
@@ -3214,7 +3425,16 @@ fi
       if (t === 'self_update' || t === 'agent_update' || t.includes('ota')) {
         category = 'updates';
         kind = 'agent_update';
-        action = safe.targetVersion ? `Agent Update → v${safe.targetVersion}` : 'Agent Update';
+        const isAlphaOta = safe.channel === 'alpha' || safe.releaseTag === 'alpha-agents';
+        if (safe.targetVersion && isAlphaOta) {
+          const cleanBase = safe.targetVersion.replace(/^v/i, '');
+          const m = cleanBase.match(/^(\d+)\.(\d+)\.(\d+)/);
+          const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : cleanBase;
+          const sha7 = safe.commit && /^[0-9a-f]{7,}$/i.test(safe.commit) ? safe.commit.slice(0, 7).toLowerCase() : '';
+          action = `Agent Update → v${nextVer}-alpha${sha7 ? `.${sha7}` : ''}`;
+        } else {
+          action = safe.targetVersion ? `Agent Update → v${safe.targetVersion}` : 'Agent Update';
+        }
       } else if (t === 'script' || t === 'run_script' || t === 'script_exec' || t === 'scheduled_script' || t.includes('script')) {
         category = 'scripts';
         kind = t === 'scheduled_script' ? 'scheduled_script' : 'script';

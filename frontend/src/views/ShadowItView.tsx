@@ -10,6 +10,7 @@ import {
 import { canMutateFleet } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
 import { FloatingToastStack } from '../components/FloatingToastStack.js';
+import { SortableTh, useTableSort } from '../utils/tableSort.js';
 
 interface ShadowItDetection {
   id: string;
@@ -36,6 +37,18 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
   const [notice, setNotice] = useState<string | null>(null);
   const [noticeIsError, setNoticeIsError] = useState(false);
   const [uninstallConfirmTarget, setUninstallConfirmTarget] = useState<ShadowItDetection | null>(null);
+  const detSort = useTableSort<'risk' | 'app' | 'category' | 'endpoint' | 'client' | 'status'>();
+  const riskOrder = (r?: string) => (r === 'high' ? 3 : r === 'medium' ? 2 : r === 'low' ? 1 : 0);
+  const sortedDetections = detSort.sortItems(detections, (d, key) => {
+    switch (key) {
+      case 'risk': return riskOrder(d.risk_level);
+      case 'app': return d.app_name || '';
+      case 'category': return d.category || '';
+      case 'endpoint': return d.hostname || d.device_id || '';
+      case 'client': return d.tenant_name || 'Global';
+      case 'status': return d.status || '';
+    }
+  });
 
   const load = useCallback(async () => {
     try {
@@ -117,17 +130,17 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
           <table className="glass-table">
             <thead>
               <tr>
-                <th>Risk</th>
-                <th>Detected Application</th>
-                <th>Category</th>
-                <th>Endpoint</th>
-                <th>Client</th>
-                <th>Status</th>
+                <SortableTh label="Risk" columnKey="risk" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
+                <SortableTh label="Detected Application" columnKey="app" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
+                <SortableTh label="Category" columnKey="category" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
+                <SortableTh label="Endpoint" columnKey="endpoint" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
+                <SortableTh label="Client" columnKey="client" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
+                <SortableTh label="Status" columnKey="status" activeKey={detSort.sortKey} direction={detSort.sortDir} onSort={detSort.toggleSort} />
                 <th style={{ textAlign: 'right' }}>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {detections.map((d) => (
+              {sortedDetections.map((d) => (
                 <tr key={d.id}>
                   <td>
                     <span

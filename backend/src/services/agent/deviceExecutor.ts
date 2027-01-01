@@ -500,7 +500,7 @@ try {
 } catch {}
 ${psDetailed}
 $out = @{ cpuUsage = $cpuLoad; ramUsedGb = $ramUsedGb; ramTotalGb = $ramTotalGb; diskFreeGb = $diskFreeGb; diskTotalGb = $diskTotalGb; netRxMbps = $rxMbps; netTxMbps = $txMbps; uptimeSeconds = $uptimeSec; loggedInUser = $loggedUser; hardwareDetails = $hw } | ConvertTo-Json -Depth 6 -Compress
-Write-Output "__VJ_START__$out__VJ_END__"
+Write-Output ("__VJ_START__" + $out + "__VJ_END__")
 `.trim();
 }
 

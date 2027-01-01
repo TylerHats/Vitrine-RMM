@@ -811,10 +811,10 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                             .join(' • ') || 'Reported via OS SMART provider'}
                           {wearPct != null && (
                             <span
-                              title="NVMe PercentageUsed / NAND endurance consumed (integer % of rated TBW; drives below 1% rated writes report 0%)"
+                              title="NVMe PercentageUsed — controller estimate of TLC/QLC NAND P/E cycle endurance consumed (not simply Host TBW ÷ Warranty TBW; may be slightly higher due to write amplification and integer rounding)"
                               style={{ marginLeft: '0.35rem', color: wearPct >= 90 ? '#f87171' : wearPct >= 75 ? '#fbbf24' : 'var(--text-dim)' }}
                             >
-                              • Wear Used: {wearPct}%
+                              {' '}• Wear Used: {wearPct}%
                             </span>
                           )}
                           {dataWrittenTb != null && dataWrittenTb > 0 && (
@@ -822,7 +822,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                               title={dataReadTb != null && dataReadTb > 0 ? `Lifetime Host Writes: ${dataWrittenTb.toFixed(2)} TB • Host Reads: ${dataReadTb.toFixed(2)} TB` : `Lifetime Host Writes (TBW): ${dataWrittenTb.toFixed(2)} TB`}
                               style={{ marginLeft: '0.35rem', color: 'var(--text-dim)' }}
                             >
-                              • TBW: {dataWrittenTb.toFixed(2)} TB
+                              {' '}• TBW: {dataWrittenTb.toFixed(2)} TB
                             </span>
                           )}
                           {availSparePct != null && availSparePct >= 0 && availSparePct <= 100 && (
@@ -830,7 +830,7 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                               title="NVMe controller available spare capacity remaining"
                               style={{ marginLeft: '0.35rem', color: availSparePct <= 10 ? '#f87171' : 'var(--text-dim)' }}
                             >
-                              • Spare: {availSparePct}%
+                              {' '}• Spare: {availSparePct}%
                             </span>
                           )}
                         </div>

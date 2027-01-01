@@ -1555,6 +1555,19 @@ class MediaRelayHub {
     });
   }
 
+  public handleAgentClipboard(sessionId: string, msg: Record<string, any>): void {
+    const sess = this.sessions.get(sessionId);
+    if (!sess || sess.closing || sess.guestGrantId) return;
+    const text = String(msg.text ?? '').slice(0, 65536);
+    const explicitPull = Boolean(msg.explicitPull);
+    this.broadcastToViewers(sess, {
+      type: 'media_clipboard',
+      sessionId,
+      text,
+      explicitPull
+    });
+  }
+
   public forwardViewerMessage(
     sessionId: string,
     rawData: Record<string, any> | Buffer | string,
@@ -1684,9 +1697,11 @@ class MediaRelayHub {
       isViewOnly &&
       (msgType === 'media_input' ||
         msgType === 'media_clipboard' ||
+        msgType === 'media_clipboard_pull' ||
         msgType === 'send_sas' ||
         msgType === 'send_combo' ||
         msgType === 'ghost_launch' ||
+        msgType === 'ghost_clear' ||
         msgType === 'set_quality' ||
         msgType === 'select_monitor')
     ) {
@@ -1697,6 +1712,7 @@ class MediaRelayHub {
       (msgType === 'send_sas' ||
         msgType === 'send_combo' ||
         msgType === 'ghost_launch' ||
+        msgType === 'ghost_clear' ||
         msgType === 'set_quality' ||
         msgType === 'select_monitor')
     ) {
@@ -1753,6 +1769,8 @@ class MediaRelayHub {
       const text = typeof msg.text === 'string' ? msg.text.slice(0, 65536) : '';
       if (!text) return false;
       sanitized = { type: 'media_clipboard', sessionId, text };
+    } else if (msgType === 'media_clipboard_pull') {
+      sanitized = { type: 'media_clipboard_pull', sessionId };
     } else if (msgType === 'set_quality') {
       const lockFps = Boolean(msg.lockFps);
       sess.lockFps = lockFps;
@@ -1922,6 +1940,8 @@ class MediaRelayHub {
         return false;
       }
       sanitized = { type: 'ghost_launch', sessionId, command: safeCmd };
+    } else if (msgType === 'ghost_clear' && sess.mode === 'ghost' && isGhostPermitted && !isViewOnly) {
+      sanitized = { type: 'ghost_clear', sessionId };
     } else if (
       (msgType === 'ghost_focus_window' || msgType === 'ghost_close_window') &&
       sess.mode === 'ghost' &&

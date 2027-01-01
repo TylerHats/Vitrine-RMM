@@ -21,6 +21,21 @@ export interface TelemetrySampleInput {
   forceHistoryInsert?: boolean;
 }
 
+export interface TelemetryVolumeSnapshot {
+  mount: string;
+  label?: string;
+  totalGb: number;
+  freeGb: number;
+  usedPct: number;
+}
+
+export interface TelemetryUptimeSegment {
+  state: 'online' | 'offline' | 'no_data';
+  start: string;
+  end: string;
+  durationMs: number;
+}
+
 export interface TelemetryHistoryPoint {
   recorded_at: string;
   cpu_usage: number;
@@ -33,6 +48,7 @@ export interface TelemetryHistoryPoint {
   net_rx_mbps: number;
   net_tx_mbps: number;
   net_total_mbps: number;
+  volumes?: TelemetryVolumeSnapshot[];
 }
 
 export interface TelemetrySeriesStats {
@@ -46,6 +62,12 @@ export interface TelemetryHistoryResponse {
   deviceId: string;
   range: string;
   sampleCount: number;
+  retentionDays: number;
+  windowStart: string;
+  windowEnd: string;
+  gapThresholdMs: number;
+  uptimePct: number | null;
+  uptimeSegments: TelemetryUptimeSegment[];
   current: {
     cpu_usage: number;
     ram_used_gb: number;
@@ -82,6 +104,60 @@ function roundTo(val: number, decimals = 2): number {
 
 function isPlainObject(v: unknown): v is Record<string, any> {
   return Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+}
+
+function extractCompactVolumes(hardwareDetailsJson: string | null | undefined): TelemetryVolumeSnapshot[] {
+  if (!hardwareDetailsJson) return [];
+  try {
+    const parsed = JSON.parse(hardwareDetailsJson);
+    const vols = parsed?.storage?.volumes;
+    if (!Array.isArray(vols)) return [];
+    const out: TelemetryVolumeSnapshot[] = [];
+    for (const v of vols.slice(0, 24)) {
+      if (!v || typeof v !== 'object') continue;
+      const mount = String(v.mount || '').trim();
+      const totalGb = Number(v.totalGb ?? 0);
+      const freeGb = Number(v.freeGb ?? 0);
+      if (!mount || !Number.isFinite(totalGb) || totalGb <= 0) continue;
+      const safeFree = Number.isFinite(freeGb) ? Math.max(0, Math.min(freeGb, totalGb)) : 0;
+      const rawPct = v.usedPct != null ? Number(v.usedPct) : ((totalGb - safeFree) / totalGb) * 100;
+      const label = v.label ? String(v.label).trim().slice(0, 64) : undefined;
+      out.push({
+        mount: mount.slice(0, 64),
+        ...(label ? { label } : {}),
+        totalGb: roundTo(totalGb, 2),
+        freeGb: roundTo(safeFree, 2),
+        usedPct: roundTo(clamp(rawPct, 0, 100), 1)
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function parseVolumesJson(raw: string | null | undefined): TelemetryVolumeSnapshot[] | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return undefined;
+    return parsed as TelemetryVolumeSnapshot[];
+  } catch {
+    return undefined;
+  }
+}
+
+export function getTelemetryRetentionDays(): number {
+  let retentionDays = 90;
+  try {
+    const globalPol = db
+      .prepare("SELECT telemetry_history_retention_days FROM policies WHERE tier = 'global' LIMIT 1")
+      .get() as { telemetry_history_retention_days?: number } | undefined;
+    if (globalPol?.telemetry_history_retention_days && Number.isFinite(globalPol.telemetry_history_retention_days)) {
+      retentionDays = Math.max(1, Math.min(3650, Math.floor(globalPol.telemetry_history_retention_days)));
+    }
+  } catch {}
+  return retentionDays;
 }
 
 /**
@@ -344,13 +420,16 @@ export function recordDeviceTelemetrySample(
     }
   }
 
+  const volumes = extractCompactVolumes(mergedHardwareJson);
+  const volumesJson = volumes.length > 0 ? JSON.stringify(volumes) : null;
+
   if (shouldInsert) {
     db.prepare(`
       INSERT INTO device_telemetry_history (
         device_id, cpu_usage, ram_used_gb, ram_total_gb,
         disk_used_pct, disk_free_gb, disk_total_gb,
-        net_rx_mbps, net_tx_mbps, recorded_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        net_rx_mbps, net_tx_mbps, volumes_json, recorded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
       deviceId,
       nextCpu,
@@ -361,6 +440,7 @@ export function recordDeviceTelemetrySample(
       nextDiskTotal,
       nextNetRx,
       nextNetTx,
+      volumesJson,
       recordedAt
     );
   }
@@ -382,7 +462,8 @@ export function recordDeviceTelemetrySample(
       disk_total_gb: nextDiskTotal,
       net_rx_mbps: nextNetRx,
       net_tx_mbps: nextNetTx,
-      net_total_mbps: roundTo(nextNetRx + nextNetTx, 3)
+      net_total_mbps: roundTo(nextNetRx + nextNetTx, 3),
+      ...(volumes.length > 0 ? { volumes } : {})
     }
   };
 }
@@ -392,7 +473,10 @@ const RANGE_HOURS_MAP: Record<string, number> = {
   '6h': 6,
   '24h': 24,
   '7d': 24 * 7,
-  '30d': 24 * 30
+  '30d': 24 * 30,
+  '90d': 24 * 90,
+  '180d': 24 * 180,
+  '360d': 24 * 360
 };
 
 function computeStats(values: number[], currentVal: number): TelemetrySeriesStats {
@@ -416,17 +500,97 @@ function computeStats(values: number[], currentVal: number): TelemetrySeriesStat
   };
 }
 
+function buildUptimeSegments(
+  timestampsMs: number[],
+  windowStartMs: number,
+  windowEndMs: number,
+  gapThresholdMs: number,
+  earliestEverMs: number | null,
+  priorSampleMs: number | null,
+  deviceCurrentlyOnline: boolean
+): { segments: TelemetryUptimeSegment[]; uptimePct: number | null } {
+  const raw: TelemetryUptimeSegment[] = [];
+  const pushSeg = (state: 'online' | 'offline' | 'no_data', startMs: number, endMs: number) => {
+    const s = Math.max(windowStartMs, Math.min(windowEndMs, startMs));
+    const e = Math.max(s, Math.min(windowEndMs, endMs));
+    if (e - s <= 0) return;
+    const prev = raw[raw.length - 1];
+    if (prev && prev.state === state) {
+      prev.end = new Date(e).toISOString();
+      prev.durationMs += e - s;
+      return;
+    }
+    raw.push({
+      state,
+      start: new Date(s).toISOString(),
+      end: new Date(e).toISOString(),
+      durationMs: e - s
+    });
+  };
+
+  if (timestampsMs.length === 0) {
+    if (priorSampleMs !== null && windowEndMs - priorSampleMs > gapThresholdMs) {
+      pushSeg('offline', windowStartMs, windowEndMs);
+    } else if (earliestEverMs !== null && earliestEverMs <= windowStartMs) {
+      pushSeg(deviceCurrentlyOnline ? 'online' : 'offline', windowStartMs, windowEndMs);
+    } else {
+      pushSeg('no_data', windowStartMs, windowEndMs);
+    }
+  } else {
+    const first = timestampsMs[0];
+    if (earliestEverMs !== null && earliestEverMs < first && first - (priorSampleMs ?? earliestEverMs) <= gapThresholdMs) {
+      pushSeg('online', windowStartMs, first);
+    } else if (priorSampleMs !== null) {
+      pushSeg('offline', windowStartMs, first);
+    } else if (first > windowStartMs) {
+      pushSeg('no_data', windowStartMs, first);
+    }
+
+    let segStart = first;
+    let prevTs = first;
+    for (let i = 1; i < timestampsMs.length; i++) {
+      const ts = timestampsMs[i];
+      if (ts - prevTs > gapThresholdMs) {
+        pushSeg('online', segStart, prevTs);
+        pushSeg('offline', prevTs, ts);
+        segStart = ts;
+      }
+      prevTs = ts;
+    }
+
+    if (deviceCurrentlyOnline || windowEndMs - prevTs <= gapThresholdMs) {
+      pushSeg('online', segStart, windowEndMs);
+    } else {
+      pushSeg('online', segStart, prevTs);
+      pushSeg('offline', prevTs, windowEndMs);
+    }
+  }
+
+  let onlineMs = 0;
+  let offlineMs = 0;
+  for (const s of raw) {
+    if (s.state === 'online') onlineMs += s.durationMs;
+    else if (s.state === 'offline') offlineMs += s.durationMs;
+  }
+  const trackedMs = onlineMs + offlineMs;
+  const uptimePct = trackedMs > 0 ? roundTo((onlineMs / trackedMs) * 100, 2) : null;
+  return { segments: raw, uptimePct };
+}
+
 export function queryDeviceTelemetryHistory(
   deviceId: string,
   rawRange?: string
 ): TelemetryHistoryResponse {
+  const retentionDays = getTelemetryRetentionDays();
   const range = rawRange && RANGE_HOURS_MAP[rawRange] ? rawRange : '24h';
   const hours = RANGE_HOURS_MAP[range];
-  const cutoffIso = new Date(Date.now() - hours * 3600_000).toISOString();
+  const windowEndMs = Date.now();
+  const windowStartMs = windowEndMs - hours * 3600_000;
+  const cutoffIso = new Date(windowStartMs).toISOString();
 
   const dev = db
     .prepare(`
-      SELECT id, cpu_usage, ram_used_gb, ram_total_gb, disk_free_gb, disk_total_gb,
+      SELECT id, status, cpu_usage, ram_used_gb, ram_total_gb, disk_free_gb, disk_total_gb,
              net_rx_mbps, net_tx_mbps, uptime_seconds, logged_in_user, last_seen
       FROM devices
       WHERE id = ?
@@ -442,6 +606,7 @@ export function queryDeviceTelemetryHistory(
   let ramUsedStats: TelemetrySeriesStats;
   let diskPctStats: TelemetrySeriesStats;
   let netStats: TelemetrySeriesStats;
+  let usedBucketSeconds = 0;
 
   const curCpu = Number(dev?.cpu_usage || 0);
   const curRamTotal = Number(dev?.ram_total_gb || 0);
@@ -455,6 +620,8 @@ export function queryDeviceTelemetryHistory(
   const curNetTx = Number(dev?.net_tx_mbps || 0);
 
   const runBucketedQuery = (bucketSeconds: number) => {
+    const safeBucket = Math.max(60, Math.floor(bucketSeconds));
+    usedBucketSeconds = safeBucket;
     const bucketRows = db
       .prepare(`
         SELECT
@@ -473,14 +640,15 @@ export function queryDeviceTelemetryHistory(
           AVG(COALESCE(net_tx_mbps, 0)) AS avg_net_tx,
           AVG(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS avg_net_tot,
           MIN(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS min_net_tot,
-          MAX(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS max_net_tot
+          MAX(COALESCE(net_rx_mbps, 0) + COALESCE(net_tx_mbps, 0)) AS max_net_tot,
+          MAX(CASE WHEN volumes_json IS NOT NULL AND volumes_json != '' THEN recorded_at || '|' || volumes_json END) AS latest_volumes_tagged
         FROM device_telemetry_history
         WHERE device_id = ? AND recorded_at >= ?
         GROUP BY CAST(COALESCE(CAST(strftime('%s', recorded_at) AS INTEGER), 0) / ? AS INTEGER)
         ORDER BY MIN(recorded_at) ASC
         LIMIT 500
       `)
-      .all(deviceId, cutoffIso, Math.max(60, Math.floor(bucketSeconds))) as any[];
+      .all(deviceId, cutoffIso, safeBucket) as any[];
 
     let totalBucketSamples = 0;
     let cpuSum = 0;
@@ -530,6 +698,10 @@ export function queryDeviceTelemetryHistory(
       netMin = Math.min(netMin, Number(b.min_net_tot ?? avgNetTot));
       netMax = Math.max(netMax, Number(b.max_net_tot ?? avgNetTot));
 
+      const taggedVol = typeof b.latest_volumes_tagged === 'string' ? b.latest_volumes_tagged : '';
+      const pipeIdx = taggedVol.indexOf('|');
+      const volumes = pipeIdx >= 0 ? parseVolumesJson(taggedVol.slice(pipeIdx + 1)) : undefined;
+
       return {
         recorded_at: normalizeIsoRecordedAt(b.recorded_at),
         cpu_usage: roundTo(avgCpu, 1),
@@ -541,7 +713,8 @@ export function queryDeviceTelemetryHistory(
         disk_total_gb: roundTo(Number(b.avg_disk_total || 0), 2),
         net_rx_mbps: roundTo(avgNetRx, 3),
         net_tx_mbps: roundTo(avgNetTx, 3),
-        net_total_mbps: roundTo(avgNetRx + avgNetTx, 3)
+        net_total_mbps: roundTo(avgNetRx + avgNetTx, 3),
+        ...(volumes ? { volumes } : {})
       };
     });
 
@@ -566,14 +739,16 @@ export function queryDeviceTelemetryHistory(
     };
   };
 
-  if (range === '30d') {
-    // Downsample 30d history in SQLite 4-hour buckets (<= 180 buckets) to avoid transferring tens of thousands of raw rows
-    ({ points, sampleCount, cpuStats, ramPctStats, ramUsedStats, diskPctStats, netStats } = runBucketedQuery(14400));
+  if (hours >= 24 * 30) {
+    // Downsample 30d/90d/180d/360d history in SQLite buckets (<= 180 buckets)
+    ({ points, sampleCount, cpuStats, ramPctStats, ramUsedStats, diskPctStats, netStats } = runBucketedQuery(
+      Math.max(14400, Math.floor((hours * 3600) / MAX_POINTS))
+    ));
   } else {
     const rawRows = db
       .prepare(`
         SELECT cpu_usage, ram_used_gb, ram_total_gb, disk_used_pct, disk_free_gb, disk_total_gb,
-               net_rx_mbps, net_tx_mbps, recorded_at
+               net_rx_mbps, net_tx_mbps, volumes_json, recorded_at
         FROM device_telemetry_history
         WHERE device_id = ? AND recorded_at >= ?
         ORDER BY recorded_at ASC, id ASC
@@ -591,6 +766,7 @@ export function queryDeviceTelemetryHistory(
         const ramUsed = Number(r.ram_used_gb || 0);
         const netRx = Number(r.net_rx_mbps || 0);
         const netTx = Number(r.net_tx_mbps || 0);
+        const volumes = parseVolumesJson(r.volumes_json);
         return {
           recorded_at: normalizeIsoRecordedAt(r.recorded_at),
           cpu_usage: roundTo(Number(r.cpu_usage || 0), 1),
@@ -602,7 +778,8 @@ export function queryDeviceTelemetryHistory(
           disk_total_gb: roundTo(Number(r.disk_total_gb || 0), 2),
           net_rx_mbps: roundTo(netRx, 3),
           net_tx_mbps: roundTo(netTx, 3),
-          net_total_mbps: roundTo(netRx + netTx, 3)
+          net_total_mbps: roundTo(netRx + netTx, 3),
+          ...(volumes ? { volumes } : {})
         };
       });
 
@@ -616,6 +793,13 @@ export function queryDeviceTelemetryHistory(
           const mid = slice[Math.floor(slice.length / 2)];
           const avgField = (getter: (p: TelemetryHistoryPoint) => number, dec = 2) =>
             roundTo(slice.reduce((acc, p) => acc + getter(p), 0) / slice.length, dec);
+          let latestVolumes: TelemetryVolumeSnapshot[] | undefined;
+          for (let j = slice.length - 1; j >= 0; j--) {
+            if (slice[j].volumes && slice[j].volumes!.length > 0) {
+              latestVolumes = slice[j].volumes;
+              break;
+            }
+          }
           downsampled.push({
             recorded_at: mid.recorded_at,
             cpu_usage: avgField((p) => p.cpu_usage, 1),
@@ -627,7 +811,8 @@ export function queryDeviceTelemetryHistory(
             disk_total_gb: avgField((p) => p.disk_total_gb, 2),
             net_rx_mbps: avgField((p) => p.net_rx_mbps, 3),
             net_tx_mbps: avgField((p) => p.net_tx_mbps, 3),
-            net_total_mbps: avgField((p) => p.net_total_mbps, 3)
+            net_total_mbps: avgField((p) => p.net_total_mbps, 3),
+            ...(latestVolumes ? { volumes: latestVolumes } : {})
           });
         }
         points = downsampled;
@@ -641,10 +826,57 @@ export function queryDeviceTelemetryHistory(
     }
   }
 
+  const gapThresholdMs =
+    usedBucketSeconds > 0
+      ? Math.max(usedBucketSeconds * 1000 * 2.2, hours >= 24 * 30 ? 6 * 3600_000 : 15 * 60_000)
+      : hours >= 24 * 7
+        ? 30 * 60_000
+        : 15 * 60_000;
+
+  let earliestEverMs: number | null = null;
+  let priorSampleMs: number | null = null;
+  try {
+    const earliestRow = db
+      .prepare('SELECT MIN(recorded_at) AS min_ts FROM device_telemetry_history WHERE device_id = ?')
+      .get(deviceId) as { min_ts?: string | null } | undefined;
+    if (earliestRow?.min_ts) {
+      const ms = parseUtcSqlTimestampMs(String(earliestRow.min_ts));
+      if (Number.isFinite(ms)) earliestEverMs = ms;
+    }
+    const priorRow = db
+      .prepare('SELECT MAX(recorded_at) AS max_ts FROM device_telemetry_history WHERE device_id = ? AND recorded_at < ?')
+      .get(deviceId, cutoffIso) as { max_ts?: string | null } | undefined;
+    if (priorRow?.max_ts) {
+      const ms = parseUtcSqlTimestampMs(String(priorRow.max_ts));
+      if (Number.isFinite(ms)) priorSampleMs = ms;
+    }
+  } catch {}
+
+  const tsList = points
+    .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+    .filter((ms) => Number.isFinite(ms))
+    .sort((a, b) => a - b);
+
+  const { segments: uptimeSegments, uptimePct } = buildUptimeSegments(
+    tsList,
+    windowStartMs,
+    windowEndMs,
+    gapThresholdMs,
+    earliestEverMs,
+    priorSampleMs,
+    String(dev?.status || '').toLowerCase() === 'online'
+  );
+
   return {
     deviceId,
     range,
     sampleCount,
+    retentionDays,
+    windowStart: new Date(windowStartMs).toISOString(),
+    windowEnd: new Date(windowEndMs).toISOString(),
+    gapThresholdMs,
+    uptimePct,
+    uptimeSegments,
     current: dev
       ? {
           cpu_usage: roundTo(curCpu, 1),
@@ -673,15 +905,7 @@ export function queryDeviceTelemetryHistory(
 }
 
 export function pruneTelemetryHistory(): number {
-  let retentionDays = 90;
-  try {
-    const globalPol = db
-      .prepare("SELECT telemetry_history_retention_days FROM policies WHERE tier = 'global' LIMIT 1")
-      .get() as { telemetry_history_retention_days?: number } | undefined;
-    if (globalPol?.telemetry_history_retention_days && globalPol.telemetry_history_retention_days > 0) {
-      retentionDays = globalPol.telemetry_history_retention_days;
-    }
-  } catch {}
+  const retentionDays = getTelemetryRetentionDays();
   const cutoffIso = new Date(Date.now() - retentionDays * 86400_000).toISOString();
   const deleteChunk = db.prepare(
     'DELETE FROM device_telemetry_history WHERE id IN (SELECT id FROM device_telemetry_history WHERE recorded_at <= ? LIMIT 10000)'

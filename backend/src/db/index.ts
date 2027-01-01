@@ -1432,6 +1432,7 @@ export function runDatabaseMigrations() {
     // Ignore if empty
   }
   safeAddColumn('devices', 'amt_supported INTEGER NOT NULL DEFAULT 0');
+  safeAddColumn('device_telemetry_history', 'volumes_json TEXT');
   safeAddColumn('devices', 'amt_provisioned INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', "amt_version TEXT NOT NULL DEFAULT ''");
   safeAddColumn('devices', "mesh_server_id TEXT NOT NULL DEFAULT 'ms2-primary'");

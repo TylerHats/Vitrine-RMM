@@ -702,3 +702,54 @@ export async function cancelMeshMigrationQueueItem(
     returnErrorPayload: true
   });
 }
+
+export async function deleteImportedMeshMigrationDevice(
+  deviceId: string
+): Promise<{ success: boolean; removed?: boolean; deviceId?: string; hostname?: string; error?: string }> {
+  return requestJson(`/migrations/meshcentral/imported/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}
+
+export async function refreshMeshMigrationStatus(payload?: {
+  url?: string;
+  apiToken?: string;
+  allowSelfSigned?: boolean;
+}): Promise<{
+  success: boolean;
+  totalDiscovered?: number;
+  onlineCount?: number;
+  offlineCount?: number;
+  updatedCount?: number;
+  staleCount?: number;
+  triggeredQueueCount?: number;
+  error?: string;
+}> {
+  return requestJson('/migrations/meshcentral/refresh-status', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    returnErrorPayload: true
+  });
+}
+
+export async function resyncMeshMigrationEndpoints(payload?: {
+  url?: string;
+  apiToken?: string;
+  allowSelfSigned?: boolean;
+}): Promise<{
+  success: boolean;
+  removedCount?: number;
+  removedDeviceIds?: string[];
+  removedHostnames?: string[];
+  onlineCount?: number;
+  offlineCount?: number;
+  totalDiscovered?: number;
+  error?: string;
+}> {
+  return requestJson('/migrations/meshcentral/resync', {
+    method: 'POST',
+    body: JSON.stringify(payload || {}),
+    returnErrorPayload: true
+  });
+}

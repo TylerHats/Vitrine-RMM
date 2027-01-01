@@ -1837,6 +1837,21 @@ export interface AuditLogRecord {
   timestamp: string;
 }
 
+export interface TelemetryVolumeSnapshot {
+  mount: string;
+  label?: string;
+  totalGb: number;
+  freeGb: number;
+  usedPct: number;
+}
+
+export interface TelemetryUptimeSegment {
+  state: 'online' | 'offline' | 'no_data';
+  start: string;
+  end: string;
+  durationMs: number;
+}
+
 export interface TelemetryHistoryPoint {
   recorded_at: string;
   cpu_usage: number;
@@ -1849,6 +1864,7 @@ export interface TelemetryHistoryPoint {
   net_rx_mbps: number;
   net_tx_mbps: number;
   net_total_mbps: number;
+  volumes?: TelemetryVolumeSnapshot[];
 }
 
 export interface TelemetrySeriesStats {
@@ -1862,6 +1878,12 @@ export interface TelemetryHistoryResponse {
   deviceId: string;
   range: string;
   sampleCount: number;
+  retentionDays?: number;
+  windowStart?: string;
+  windowEnd?: string;
+  gapThresholdMs?: number;
+  uptimePct?: number | null;
+  uptimeSegments?: TelemetryUptimeSegment[];
   current: {
     cpu_usage: number;
     ram_used_gb: number;

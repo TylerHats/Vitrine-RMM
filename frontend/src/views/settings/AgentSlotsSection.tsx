@@ -208,7 +208,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
         preflight: pf,
         onProceed: async () => {
           setWarningModal(null);
-          await onExecute();
+          void onExecute();
         }
       });
       return;
@@ -219,7 +219,9 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
       description: actionSummary,
       confirmLabel,
       variant: 'warning',
-      onConfirm: () => onExecute()
+      onConfirm: () => {
+        void onExecute();
+      }
     });
   };
 
@@ -260,9 +262,14 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
       const activeVer = updatedSlot?.installedVersion;
       const isAlphaUpd = updatedSlot?.channel === 'alpha' || updatedSlot?.releaseTag === 'alpha-agents';
       const activeSha = updatedSlot?.installedCommit?.slice(0, 7);
+      const fmtAlpha = (ver: string, sha?: string) => {
+        const m = ver.replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+        const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : ver.replace(/^v/i, '');
+        return `v${nextVer}-alpha${sha && sha !== 'alpha' ? `.${sha}` : ''}`;
+      };
       const buildDesc = activeVer
         ? isAlphaUpd
-          ? `Alpha${activeSha ? ` @ ${activeSha}` : ''} (base v${activeVer})`
+          ? fmtAlpha(activeVer, activeSha)
           : `v${activeVer}${activeSha ? ` (${activeSha})` : ''}`
         : '';
       setNotice(
@@ -534,13 +541,16 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       if (!version) return <span>Missing</span>;
                       const sha7 = commit && commit !== 'alpha' ? commit.slice(0, 7) : '';
                       if (isAlpha) {
+                        const cleanBase = version.replace(/^v/i, '');
+                        const m = cleanBase.match(/^(\d+)\.(\d+)\.(\d+)/);
+                        const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : cleanBase;
                         return (
-                          <>
-                            <span>Alpha{sha7 ? ` @ ${sha7}` : ''}</span>
-                            <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.71rem' }}>
-                              base v{version}
+                          <span title={`Pre-release alpha targeting v${nextVer} (based on v${cleanBase})`}>
+                            <span>v{nextVer}-alpha{sha7 ? `.${sha7}` : ''}</span>
+                            <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.7rem' }}>
+                              base v{cleanBase}
                             </span>
-                          </>
+                          </span>
                         );
                       }
                       return (

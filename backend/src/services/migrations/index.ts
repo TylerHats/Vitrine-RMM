@@ -12,10 +12,12 @@ export interface MigrationScanItem {
   ipAddress: string;
   status: string;
   meshNodeId: string | null;
+  meshOnline: boolean;
   nativeWssConnected: boolean;
   agentVariant: string | null;
   agentTransport: string | null;
   stage: 'legacy_only' | 'dual_stack_unverified' | 'native_verified' | 'migrated_clean' | 'native_offline';
+  migrationStatus: 'vitrine_verified' | 'vitrine_deployed' | 'vitrine_offline' | 'pending_deploy' | 'mesh_online' | 'offline';
   hasLegacyAgent: boolean;
   companionInstalled?: boolean;
   companionDeployPending?: boolean;
@@ -76,11 +78,19 @@ const meshCentralMigrationProvider: MigrationProvider = {
     }
     sql += ' ORDER BY d.hostname ASC';
 
+    const meshBridgeConnected = meshBridge.getStatus().connected;
     const rows = db.prepare(sql).all(...params) as any[];
     return rows.map((row) => {
       const wsLive = agentSocketHub.isConnected(row.id);
       const meshNode = row.mesh_node_id ? String(row.mesh_node_id).trim() : '';
       const hasLegacyAgent = Boolean(meshNode && !meshNode.startsWith('native-migrated-'));
+      const companionInstalled = Boolean(row.companion_installed);
+      const queueStatus = row.queue_status || null;
+      const meshOnline = hasLegacyAgent
+        ? meshBridgeConnected
+          ? meshBridge.isMeshNodeOnline(meshNode)
+          : String(row.status || '').toLowerCase() === 'online'
+        : false;
       let stage: MigrationScanItem['stage'] = 'migrated_clean';
       if (hasLegacyAgent && !wsLive) {
         stage = 'legacy_only';
@@ -92,6 +102,21 @@ const meshCentralMigrationProvider: MigrationProvider = {
         stage = 'native_offline';
       }
 
+      let migrationStatus: MigrationScanItem['migrationStatus'] = 'offline';
+      if (stage === 'migrated_clean' || stage === 'native_verified') {
+        migrationStatus = 'vitrine_verified';
+      } else if (stage === 'dual_stack_unverified') {
+        migrationStatus = 'vitrine_deployed';
+      } else if (stage === 'native_offline' || (companionInstalled && !wsLive)) {
+        migrationStatus = 'vitrine_offline';
+      } else if (queueStatus === 'pending_online' || queueStatus === 'deploying') {
+        migrationStatus = 'pending_deploy';
+      } else if (hasLegacyAgent && meshOnline) {
+        migrationStatus = 'mesh_online';
+      } else {
+        migrationStatus = 'offline';
+      }
+
       return {
         deviceId: row.id,
         hostname: row.hostname,
@@ -100,14 +125,16 @@ const meshCentralMigrationProvider: MigrationProvider = {
         ipAddress: row.ip_address || '',
         status: row.status || 'offline',
         meshNodeId: row.mesh_node_id || null,
+        meshOnline,
         nativeWssConnected: wsLive,
         agentVariant: row.agent_binary_variant || null,
         agentTransport: row.agent_transport || null,
         stage,
+        migrationStatus,
         hasLegacyAgent,
-        companionInstalled: Boolean(row.companion_installed),
+        companionInstalled,
         companionDeployPending: Boolean(row.companion_deploy_pending),
-        queueStatus: row.queue_status || null,
+        queueStatus,
         queueAttempts: Number(row.queue_attempts || 0),
         queueLastError: row.queue_last_error || null
       };

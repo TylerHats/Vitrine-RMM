@@ -1036,6 +1036,15 @@ export class AgentSocketHub {
           return;
         }
 
+        if (msgType === 'media_clipboard') {
+          const sessionId = String(msg.sessionId || '').trim();
+          const msess = sessionId ? mediaHub.getSession(sessionId) : null;
+          if (msess && msess.deviceId === dev.id) {
+            mediaHub.handleAgentClipboard(sessionId, msg);
+          }
+          return;
+        }
+
         if (
           msgType === 'ft_ack' ||
           msgType === 'ft_credit' ||

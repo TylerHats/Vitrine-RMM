@@ -33,7 +33,7 @@ export type DeviceDetailTab =
   | 'attributes'
   | 'chat';
 
-export type TelemetryRange = '1h' | '6h' | '24h' | '7d' | '30d';
+export type TelemetryRange = '1h' | '6h' | '24h' | '7d' | '30d' | '90d' | '180d' | '360d';
 
 export type AmtPowerAction =
   | 'power_on'
