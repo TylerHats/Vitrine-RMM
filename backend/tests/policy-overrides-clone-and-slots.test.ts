@@ -267,6 +267,83 @@ test('Policy section overrides climb chain, target edits, cloning, and agent slo
     assert.equal(tsAheadRes.status, 'remote_ahead_of_server');
     assert.equal(tsAheadRes.remoteVsInstalled, 'newer');
     assert.equal(tsAheadRes.remoteVsServer, 'ahead');
+
+    // 7. Unchanged-agent source detection: commits between remote and server only touch backend/frontend TS
+    const unchangedTimeline = [
+      { sha7: '4bca1cc', dateMs: Date.parse('2027-01-01T12:00:00Z') },
+      { sha7: '0abc14f', dateMs: Date.parse('2027-01-01T14:00:00Z') },
+      { sha7: 'db826d1', dateMs: Date.parse('2027-01-01T16:00:00Z') }
+    ];
+    const unchangedReady = computeAgentSlotAlignment({
+      family: 'windows',
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'db826d198765',
+      installedVersion: '3.7.0',
+      installedCommit: '4bca1cc12345',
+      installedAt: '2027-01-01T12:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: '0abc14f11111', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: unchangedTimeline,
+      changedFilesByPair: {
+        '0abc14f..db826d1': ['backend/src/services/updater/agentSlots.ts', 'frontend/src/views/settings/AgentSlotsSection.tsx']
+      }
+    });
+    assert.equal(unchangedReady.status, 'update_ready');
+    assert.equal(unchangedReady.matchesServer, true);
+    assert.equal(unchangedReady.canOfferPrimaryUpdate, true);
+    assert.match(unchangedReady.detail, /no windows agent source changes/i);
+
+    const unchangedUpToDate = computeAgentSlotAlignment({
+      family: 'windows',
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'db826d198765',
+      installedVersion: '3.7.0',
+      installedCommit: '0abc14f11111',
+      installedAt: '2027-01-01T14:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: '0abc14f11111', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: unchangedTimeline,
+      changedFilesByPair: {
+        '0abc14f..db826d1': ['backend/src/services/updater/agentSlots.ts', 'frontend/src/views/settings/AgentSlotsSection.tsx']
+      }
+    });
+    assert.equal(unchangedUpToDate.status, 'up_to_date');
+    assert.equal(unchangedUpToDate.matchesServer, true);
+
+    // Changed Windows agent file: Windows warns newer_not_matching_server, Linux stays update_ready
+    const winChanged = computeAgentSlotAlignment({
+      family: 'windows',
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'db826d198765',
+      installedVersion: '3.7.0',
+      installedCommit: '4bca1cc12345',
+      installedAt: '2027-01-01T12:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: '0abc14f11111', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: unchangedTimeline,
+      changedFilesByPair: {
+        '0abc14f..db826d1': ['backend/windows-agent/win_media.hpp']
+      }
+    });
+    assert.equal(winChanged.status, 'newer_not_matching_server');
+    assert.equal(winChanged.matchesServer, false);
+
+    const linuxUnchanged = computeAgentSlotAlignment({
+      family: 'linux',
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'db826d198765',
+      installedVersion: '3.7.0',
+      installedCommit: '4bca1cc12345',
+      installedAt: '2027-01-01T12:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: '0abc14f11111', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: unchangedTimeline,
+      changedFilesByPair: {
+        '0abc14f..db826d1': ['backend/windows-agent/win_media.hpp']
+      }
+    });
+    assert.equal(linuxUnchanged.status, 'update_ready');
+    assert.equal(linuxUnchanged.matchesServer, true);
   } finally {
     await app.close();
     try { closeDatabase(); } catch {}

@@ -1126,11 +1126,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       });
     }
 
-    if (isPublicEndpoint) {
-      return;
-    }
-
-    // Pause non-agent console writes while a live server update or rollback is actively running
+    // Pause mutating console, auth, QuickSupport, and guest-portal writes while a live server update or rollback is running
     if (
       systemUpdaterService.isOperationInProgress() &&
       request.method !== 'GET' &&
@@ -1145,6 +1141,10 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
         maintenance: true,
         updateProgress: systemUpdaterService.getOperationProgress(false)
       });
+    }
+
+    if (isPublicEndpoint) {
+      return;
     }
 
     if (!request.auth) {

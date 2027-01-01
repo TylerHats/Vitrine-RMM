@@ -411,6 +411,7 @@ function MainConsoleApp() {
   });
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
   const [maintenanceProgress, setMaintenanceProgress] = useState<SystemUpdateProgress | null>(null);
+  const shouldPollUnauthMaintRef = useRef(true);
 
   useEffect(() => {
     let active = true;
@@ -430,9 +431,22 @@ function MainConsoleApp() {
       .catch(() => {
         // Ignore startup maintenance probe errors
       });
+    const unauthPollId = window.setInterval(() => {
+      if (!active || document.hidden || !shouldPollUnauthMaintRef.current) return;
+      void fetchSystemUpdateProgress()
+        .then((prog) => {
+          if (active && prog?.active) {
+            setMaintenanceProgress(prog);
+          }
+        })
+        .catch(() => {
+          // Ignore transient poll errors
+        });
+    }, 10_000);
     return () => {
       active = false;
       window.removeEventListener('vitrine:maintenance', onMaint);
+      window.clearInterval(unauthPollId);
     };
   }, []);
 
@@ -515,6 +529,10 @@ function MainConsoleApp() {
       publicConfig?.quicksupport_custom_domain &&
         window.location.hostname.toLowerCase() === publicConfig.quicksupport_custom_domain.toLowerCase()
     );
+
+  useEffect(() => {
+    shouldPollUnauthMaintRef.current = !currentUser || isGuestRoute || isQuickSupportRoute;
+  }, [currentUser, isGuestRoute, isQuickSupportRoute]);
 
   // Dedicated Standalone Pop-Out Windows (/popout/terminal/:id, /popout/remote/:id, /popout/ghost/:id)
   const popoutMatch =
@@ -1103,48 +1121,64 @@ function MainConsoleApp() {
     }
   };
 
+  const maintenanceOverlayEl = maintenanceProgress?.active ? (
+    <MaintenanceOverlay
+      initialProgress={maintenanceProgress}
+      onDismiss={() => setMaintenanceProgress(null)}
+    />
+  ) : null;
+
   if (isGuestRoute) {
     return (
-      <ErrorBoundary fallbackTitle="Guest Portal Error">
-        <Suspense
-          fallback={
-            <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
-              Loading Guest Portal...
-            </div>
-          }
-        >
-          <GuestPortalView grantId={guestGrantId || ''} brandName={publicConfig?.brand_name} />
-        </Suspense>
-      </ErrorBoundary>
+      <>
+        <ErrorBoundary fallbackTitle="Guest Portal Error">
+          <Suspense
+            fallback={
+              <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
+                Loading Guest Portal...
+              </div>
+            }
+          >
+            <GuestPortalView grantId={guestGrantId || ''} brandName={publicConfig?.brand_name} />
+          </Suspense>
+        </ErrorBoundary>
+        {maintenanceOverlayEl}
+      </>
     );
   }
 
   if (isQuickSupportRoute) {
     return (
-      <ErrorBoundary fallbackTitle="QuickSupport Portal Error">
-        <Suspense
-          fallback={
-            <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
-              Loading QuickSupport Portal...
-            </div>
-          }
-        >
-          <QuickSupportPortalView />
-        </Suspense>
-      </ErrorBoundary>
+      <>
+        <ErrorBoundary fallbackTitle="QuickSupport Portal Error">
+          <Suspense
+            fallback={
+              <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
+                Loading QuickSupport Portal...
+              </div>
+            }
+          >
+            <QuickSupportPortalView />
+          </Suspense>
+        </ErrorBoundary>
+        {maintenanceOverlayEl}
+      </>
     );
   }
 
   if (!authChecked) {
     return (
-      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
-        <div style={{ textAlign: 'center' }}>
-          <div className="pulse-dot" style={{ margin: '0 auto 1rem', width: '14px', height: '14px' }} />
-          <div style={{ fontSize: '0.9rem', opacity: 0.85 }}>
-            Loading {publicConfig?.brand_name || 'Vitrine RMM'}...
+      <>
+        <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'var(--surface-base)', color: 'var(--text-main)' }}>
+          <div style={{ textAlign: 'center' }}>
+            <div className="pulse-dot" style={{ margin: '0 auto 1rem', width: '14px', height: '14px' }} />
+            <div style={{ fontSize: '0.9rem', opacity: 0.85 }}>
+              Loading {publicConfig?.brand_name || 'Vitrine RMM'}...
+            </div>
           </div>
         </div>
-      </div>
+        {maintenanceOverlayEl}
+      </>
     );
   }
 
@@ -1172,21 +1206,30 @@ function MainConsoleApp() {
 
   if (!currentUser && passwordLink) {
     return (
-      <SetPasswordFromLinkView
-        token={passwordLink.token}
-        kind={passwordLink.kind}
-        brandName={publicConfig?.brand_name || 'Vitrine RMM'}
-        onDone={() => setPasswordLink(null)}
-      />
+      <>
+        <SetPasswordFromLinkView
+          token={passwordLink.token}
+          kind={passwordLink.kind}
+          brandName={publicConfig?.brand_name || 'Vitrine RMM'}
+          onDone={() => setPasswordLink(null)}
+        />
+        {maintenanceOverlayEl}
+      </>
     );
   }
   if (!currentUser && showForgotPassword) {
-    return <ForgotPasswordView onBack={() => setShowForgotPassword(false)} />;
+    return (
+      <>
+        <ForgotPasswordView onBack={() => setShowForgotPassword(false)} />
+        {maintenanceOverlayEl}
+      </>
+    );
   }
 
   if (!currentUser || needsInitialMfaConfirm) {
     return (
-      <LoginView
+      <>
+        <LoginView
         onForgotPassword={() => setShowForgotPassword(true)}
         authStatus={{
           initialized: authMeta.initialized,
@@ -1222,6 +1265,8 @@ function MainConsoleApp() {
         }}
         onOpenQuickSupport={() => navigatePath(configuredQsPath || '/remote')}
       />
+        {maintenanceOverlayEl}
+      </>
     );
   }
 
@@ -2059,12 +2104,7 @@ function MainConsoleApp() {
         </button>
       )}
 
-      {maintenanceProgress?.active && (
-        <MaintenanceOverlay
-          initialProgress={maintenanceProgress}
-          onDismiss={() => setMaintenanceProgress(null)}
-        />
-      )}
+      {maintenanceOverlayEl}
     </div>
   );
 }

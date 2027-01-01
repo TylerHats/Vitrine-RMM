@@ -27,6 +27,7 @@ import {
   resolveOtaPlatformMeta
 } from './agentRollout.js';
 import {
+  formatLookAheadAlphaVersion,
   getActiveWindowsSigningStampKey,
   getAgentSlotUpdatePreflight
 } from './agentSlots.js';
@@ -1389,10 +1390,14 @@ export class SystemUpdaterService {
 
       const fromVersion = status.installedVersion;
       const fromCommit = status.installedCommit;
+      const isAlphaFrom = status.channel === 'alpha' || String(fromVersion || '').includes('-alpha');
+      const fromDisplay = isAlphaFrom
+        ? formatLookAheadAlphaVersion(status.latestStable.version || fromVersion, fromCommit).replace(/^v/i, '')
+        : fromVersion;
       const targetVersion =
         status.channel === 'stable'
           ? status.latestStable.version
-          : `${status.latestStable.version}-alpha.${status.latestAlpha.sha}`;
+          : formatLookAheadAlphaVersion(status.latestStable.version || fromVersion, status.latestAlpha.sha).replace(/^v/i, '');
       let recordedCommit =
         status.channel === 'stable' ? status.latestStable.commitSha : status.latestAlpha.sha;
       const targetNotes =
@@ -1406,11 +1411,11 @@ export class SystemUpdaterService {
         if (settings.update_auto_backup) {
           this.setProgress(
             { phase: 'backup', label: 'Creating pre-update backup snapshot...', percent: 25, targetVersion },
-            'Creating encrypted pre-update backup snapshot (Docker mode)'
+            `Creating encrypted pre-update backup snapshot before ${fromDisplay} -> ${targetVersion} (Docker mode)`
           );
           const bak = await backupService.createBackupAsync({
             triggerType: 'pre-update',
-            notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
+            notes: `Automatic pre-update snapshot before upgrading ${fromDisplay} -> ${targetVersion}`
           });
           preUpdateBackupId = bak.id;
         }
@@ -1545,11 +1550,11 @@ export class SystemUpdaterService {
         if (settings.update_auto_backup) {
           this.setProgress(
             { phase: 'backup', label: 'Creating pre-update encrypted backup...', percent: 15, targetVersion },
-            `Creating pre-update backup before ${fromVersion} -> ${targetVersion}`
+            `Creating pre-update backup before ${fromDisplay} -> ${targetVersion}`
           );
           const bak = await backupService.createBackupAsync({
             triggerType: 'pre-update',
-            notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
+            notes: `Automatic pre-update snapshot before upgrading ${fromDisplay} -> ${targetVersion}`
           });
           preUpdateBackupId = bak.id;
           preUpdateBackupFilePath = (bak as any).filePath || (bak as any).file_path || null;
@@ -1683,7 +1688,7 @@ export class SystemUpdaterService {
         `).run(
           updateId,
           status.channel,
-          fromVersion,
+          fromDisplay,
           targetVersion,
           fromCommit,
           recordedCommit,
@@ -1697,7 +1702,7 @@ export class SystemUpdaterService {
         `).run(
           `aud-upd-${crypto.randomUUID()}`,
           actor,
-          `Updated on ${status.channel.toUpperCase()} channel: ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit}). Pre-update backup: ${preUpdateBackupId || 'none'}.`
+          `Updated on ${status.channel.toUpperCase()} channel: ${fromDisplay} -> ${targetVersion}. Pre-update backup: ${preUpdateBackupId || 'none'}.`
         );
 
         let agentRolloutSummary: { queuedCount: number; liveDispatchedCount: number } | null = null;

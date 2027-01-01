@@ -248,7 +248,75 @@ export interface MainCommitEntry {
 
 export type CommitRelation = 'newer' | 'older' | 'same' | 'unknown';
 
-const gitCommitCompareCache = new Map<string, { rel: CommitRelation; expiresAt: number }>();
+const AGENT_FAMILY_SOURCE_PATHS: Record<AgentFamily, string[]> = {
+  windows: [
+    'backend/windows-agent/',
+    'backend/src/services/agent/iconProcessor.ts',
+    'branding/',
+    '.github/workflows/agent-bundles.yml'
+  ],
+  linux: [
+    'backend/posix-agent/',
+    'branding/',
+    '.github/workflows/agent-bundles.yml'
+  ],
+  macos: [
+    'backend/posix-agent/',
+    'backend/macos-helper/',
+    '.github/workflows/macos-agent.yml'
+  ]
+};
+
+const gitCommitCompareCache = new Map<
+  string,
+  { rel: CommitRelation; changedFiles: string[] | null; expiresAt: number }
+>();
+
+function fileListTouchesAgentFamily(family: AgentFamily, files: string[]): boolean {
+  const prefixes = AGENT_FAMILY_SOURCE_PATHS[family];
+  return files.some((f) => {
+    const norm = String(f || '').replace(/\\/g, '/').trim();
+    return prefixes.some((p) => (p.endsWith('/') ? norm.startsWith(p) : norm === p));
+  });
+}
+
+export function hasAgentFamilyChangesBetween(
+  family: AgentFamily,
+  baseSha: string | null | undefined,
+  headSha: string | null | undefined,
+  opts?: {
+    repoRoot?: string | null;
+    changedFilesByPair?: Record<string, string[]>;
+  }
+): boolean | null {
+  const base = normShortSha(baseSha);
+  const head = normShortSha(headSha);
+  if (!base || !head) return null;
+  if (base === head) return false;
+
+  const directFiles = opts?.changedFilesByPair?.[`${base}..${head}`];
+  if (Array.isArray(directFiles)) {
+    return fileListTouchesAgentFamily(family, directFiles);
+  }
+  const invFiles = opts?.changedFilesByPair?.[`${head}..${base}`];
+  if (Array.isArray(invFiles)) {
+    return fileListTouchesAgentFamily(family, invFiles);
+  }
+
+  if (opts?.repoRoot) {
+    try {
+      const out = execFileSync(
+        'git',
+        ['-C', opts.repoRoot, 'diff', '--name-only', `${base}..${head}`, '--', ...AGENT_FAMILY_SOURCE_PATHS[family]],
+        { encoding: 'utf8', timeout: 1500, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      return out.trim().length > 0;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 
 function checkGitIsAncestor(repoRoot: string, ancestorSha: string, descendantSha: string): boolean | null {
   try {
@@ -310,27 +378,32 @@ export function compareCommitsAuthoritative(
   return 'unknown';
 }
 
-async function resolveGitHubCommitRelation(baseSha: string, headSha: string): Promise<CommitRelation> {
+async function resolveGitHubCommitCompare(
+  baseSha: string,
+  headSha: string
+): Promise<{ rel: CommitRelation; changedFiles: string[] | null }> {
   const base = normShortSha(baseSha);
   const head = normShortSha(headSha);
-  if (!base || !head) return 'unknown';
-  if (base === head) return 'same';
+  if (!base || !head) return { rel: 'unknown', changedFiles: null };
+  if (base === head) return { rel: 'same', changedFiles: [] };
 
   const key = `${base}..${head}`;
   const cached = gitCommitCompareCache.get(key);
-  if (cached && Date.now() < cached.expiresAt) return cached.rel;
+  if (cached && Date.now() < cached.expiresAt) {
+    return { rel: cached.rel, changedFiles: cached.changedFiles };
+  }
 
   const invKey = `${head}..${base}`;
   const invCached = gitCommitCompareCache.get(invKey);
   if (invCached && Date.now() < invCached.expiresAt) {
     const flipped: CommitRelation =
       invCached.rel === 'newer' ? 'older' : invCached.rel === 'older' ? 'newer' : invCached.rel;
-    return flipped;
+    return { rel: flipped, changedFiles: invCached.changedFiles };
   }
 
   const cmp = await fetchJsonSafe(
     `https://api.github.com/repos/${GITHUB_REPO}/compare/${base}...${head}`,
-    32 * 1024
+    256 * 1024
   );
   let rel: CommitRelation = 'unknown';
   const status = String(cmp?.status || '').toLowerCase();
@@ -338,11 +411,16 @@ async function resolveGitHubCommitRelation(baseSha: string, headSha: string): Pr
   else if (status === 'behind') rel = 'older';
   else if (status === 'identical') rel = 'same';
 
-  gitCommitCompareCache.set(key, { rel, expiresAt: Date.now() + 30 * 60_000 });
-  return rel;
+  const changedFiles = Array.isArray(cmp?.files)
+    ? cmp.files.map((f: any) => String(f?.filename || '')).filter(Boolean)
+    : null;
+
+  gitCommitCompareCache.set(key, { rel, changedFiles, expiresAt: Date.now() + 30 * 60_000 });
+  return { rel, changedFiles };
 }
 
 export function computeAgentSlotAlignment(params: {
+  family?: AgentFamily;
   channel: AgentSlotChannel;
   serverVersion: string;
   serverCommit: string;
@@ -354,8 +432,10 @@ export function computeAgentSlotAlignment(params: {
   mainCommits?: MainCommitEntry[];
   repoRoot?: string | null;
   commitRelations?: Record<string, CommitRelation>;
+  changedFilesByPair?: Record<string, string[]>;
 }): AgentSlotAlignment {
   const {
+    family,
     channel,
     serverVersion,
     serverCommit,
@@ -366,7 +446,8 @@ export function computeAgentSlotAlignment(params: {
     latestAvailable,
     mainCommits,
     repoRoot,
-    commitRelations
+    commitRelations,
+    changedFilesByPair
   } = params;
   const cleanServerVer = cleanSlotSemver(serverVersion) || serverVersion;
   const srvSha7 = normShortSha(serverCommit);
@@ -395,7 +476,7 @@ export function computeAgentSlotAlignment(params: {
   const remVer = cleanSlotSemver(latestAvailable.version) || latestAvailable.version;
   const remSha7 = normShortSha(latestAvailable.commit);
 
-  const matchesServer =
+  let matchesServer =
     channel === 'alpha'
       ? compareSlotSemver(remVer, cleanServerVer) === 0 && (Boolean(srvSha7 && remSha7) ? remSha7 === srvSha7 : true)
       : compareSlotSemver(remVer, cleanServerVer) >= 0;
@@ -419,6 +500,24 @@ export function computeAgentSlotAlignment(params: {
     }
   } else {
     remoteVsServer = 'same';
+  }
+
+  let noAgentChangesSinceRemote = false;
+  if (
+    !matchesServer &&
+    channel === 'alpha' &&
+    family &&
+    srvSemverCmp === 0 &&
+    remSha7 &&
+    srvSha7 &&
+    remSha7 !== srvSha7 &&
+    remoteVsServer === 'behind'
+  ) {
+    const changed = hasAgentFamilyChangesBetween(family, remSha7, srvSha7, { repoRoot, changedFilesByPair });
+    if (changed === false) {
+      matchesServer = true;
+      noAgentChangesSinceRemote = true;
+    }
   }
 
   const fmt = (ver: string, sha: string | null) =>
@@ -460,10 +559,29 @@ export function computeAgentSlotAlignment(params: {
     };
   }
 
-  const instMatchesServer =
+  let instMatchesServer =
     channel === 'alpha'
       ? compareSlotSemver(instVer, cleanServerVer) === 0 && (Boolean(srvSha7 && instSha7) ? instSha7 === srvSha7 : true)
       : compareSlotSemver(instVer, cleanServerVer) >= 0;
+  let noAgentChangesSinceInstalled = false;
+  if (
+    !instMatchesServer &&
+    channel === 'alpha' &&
+    family &&
+    compareSlotSemver(instVer, cleanServerVer) === 0 &&
+    instSha7 &&
+    srvSha7 &&
+    instSha7 !== srvSha7
+  ) {
+    const instVsSrv = compareCommitsAuthoritative(instSha7, srvSha7, cmpOpts);
+    if (instVsSrv === 'older') {
+      const changed = hasAgentFamilyChangesBetween(family, instSha7, srvSha7, { repoRoot, changedFilesByPair });
+      if (changed === false) {
+        instMatchesServer = true;
+        noAgentChangesSinceInstalled = true;
+      }
+    }
+  }
 
   let remoteVsInstalled: 'newer' | 'same' | 'older' | 'unknown' = 'same';
   const semverCmp = compareSlotSemver(remVer, instVer);
@@ -519,7 +637,9 @@ export function computeAgentSlotAlignment(params: {
       return {
         status: 'update_ready',
         headline: 'Update Ready (Matches Running Server)',
-        detail: `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)} and matches server ${fmt(cleanServerVer, srvSha7)}.`,
+        detail: noAgentChangesSinceRemote
+          ? `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)} and is current for running server ${fmt(cleanServerVer, srvSha7)} (no ${family} agent source changes since ${remSha7}).`
+          : `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)} and matches server ${fmt(cleanServerVer, srvSha7)}.`,
         matchesServer: true,
         remoteVsInstalled: 'newer',
         remoteVsServer,
@@ -565,7 +685,9 @@ export function computeAgentSlotAlignment(params: {
     return {
       status: 'up_to_date',
       headline: 'Up to Date With Server & GitHub',
-      detail: `Installed ${fmt(instVer, instSha7)} matches both GitHub and running server ${fmt(cleanServerVer, srvSha7)}.`,
+      detail: noAgentChangesSinceInstalled
+        ? `Installed ${fmt(instVer, instSha7)} matches GitHub and is current for running server ${fmt(cleanServerVer, srvSha7)} (no ${family} agent source changes since ${instSha7}).`
+        : `Installed ${fmt(instVer, instSha7)} matches both GitHub and running server ${fmt(cleanServerVer, srvSha7)}.`,
       matchesServer: true,
       remoteVsInstalled,
       remoteVsServer,
@@ -1824,20 +1946,28 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     }
 
     const commitRelations: Record<string, CommitRelation> = {};
+    const changedFilesByPair: Record<string, string[]> = {};
     if (channel === 'alpha' && latestAvailable) {
       const remSha7 = normShortSha(latestAvailable.commit);
       const instSha7 = normShortSha(installedCommit);
       const srvSha7 = normShortSha(serverCommit);
       const pairsToCheck: Array<[string, string]> = [];
       if (remSha7 && instSha7 && remSha7 !== instSha7) pairsToCheck.push([instSha7, remSha7]);
-      if (remSha7 && srvSha7 && remSha7 !== srvSha7 && srvSha7 !== instSha7) pairsToCheck.push([srvSha7, remSha7]);
+      if (remSha7 && srvSha7 && remSha7 !== srvSha7) pairsToCheck.push([remSha7, srvSha7]);
+      if (instSha7 && srvSha7 && instSha7 !== srvSha7 && instSha7 !== remSha7) {
+        pairsToCheck.push([instSha7, srvSha7]);
+      }
       for (const [baseSha, headSha] of pairsToCheck) {
         const localRel = compareCommitsAuthoritative(headSha, baseSha, {
           mainCommits: catalog.mainCommits,
           repoRoot: hasRepoRoot ? repoRoot : null
         });
-        if (localRel === 'unknown') {
-          commitRelations[`${baseSha}..${headSha}`] = await resolveGitHubCommitRelation(baseSha, headSha);
+        if (localRel === 'unknown' || (!hasRepoRoot && headSha === srvSha7)) {
+          const cmp = await resolveGitHubCommitCompare(baseSha, headSha);
+          commitRelations[`${baseSha}..${headSha}`] = localRel === 'unknown' ? cmp.rel : localRel;
+          if (Array.isArray(cmp.changedFiles)) {
+            changedFilesByPair[`${baseSha}..${headSha}`] = cmp.changedFiles;
+          }
         } else {
           commitRelations[`${baseSha}..${headSha}`] = localRel;
         }
@@ -1845,6 +1975,7 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     }
 
     const alignment = computeAgentSlotAlignment({
+      family: fam,
       channel,
       serverVersion: APP_VERSION,
       serverCommit,
@@ -1855,7 +1986,8 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
       latestAvailable,
       mainCommits: catalog.mainCommits,
       repoRoot: hasRepoRoot ? repoRoot : null,
-      commitRelations
+      commitRelations,
+      changedFilesByPair
     });
 
     const updateAvailable = Boolean(latestAvailable) && (!installedVersion || alignment.remoteVsInstalled === 'newer');
