@@ -48,6 +48,7 @@ test('Policy section overrides climb chain, target edits, cloning, and agent slo
         target_id: 'd-ps-1',
         telemetry_interval_sec: 15,
         max_snooze_hours: 2,
+        is_active: 1,
         overrides: ['telemetry_interval_sec', 'max_snooze_hours']
       }
     });

@@ -74,6 +74,7 @@ import {
 import {
   listShadowItDetections,
   scanShadowItFromInventory,
+  scanShadowItFleet,
   updateShadowItStatus,
   remediateShadowItDetection
 } from '../services/shadowIt/index.js';
@@ -1875,7 +1876,11 @@ export async function registerV3Routes(server: FastifyInstance) {
   server.post('/api/patches/third-party-auto', async (request: any, reply: any) => {
     const user = request.auth?.user;
     if (!isTechnicianOrAbove(user?.role)) return reply.code(403).send({ error: 'Technician role required' });
-    const body = (request.body || {}) as { deviceId?: string };
+    const body = (request.body || {}) as { deviceId?: string; tenantId?: string };
+    const requestedTenantId = body.tenantId && body.tenantId !== 'all' ? String(body.tenantId).trim() : null;
+    if (requestedTenantId && !canUserAccessTenant(user, requestedTenantId)) {
+      return reply.code(403).send({ error: 'Forbidden' });
+    }
 
     const kbRows = db
       .prepare("SELECT LOWER(COALESCE(NULLIF(kb_or_pkg_id, ''), kb_id)) as pkg, LOWER(COALESCE(title, '')) as title, LOWER(COALESCE(platform, 'all')) as platform, tenant_id FROM kb_blacklist")
@@ -1884,15 +1889,20 @@ export async function registerV3Routes(server: FastifyInstance) {
     const allowedTenants = getAllowedTenantIds(user);
     let devs: any[] = [];
     if (body.deviceId) {
-      devs = [db.prepare("SELECT * FROM devices WHERE id = ? AND status = 'online'").get(body.deviceId)].filter(Boolean) as any[];
-    } else if (allowedTenants === null) {
-      devs = db.prepare("SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' LIMIT 25").all() as any[];
-    } else if (allowedTenants.length > 0) {
-      devs = db
-        .prepare(
-          `SELECT * FROM devices WHERE status = 'online' AND COALESCE(lifecycle_state, 'active') = 'active' AND tenant_id IN (${allowedTenants.map(() => '?').join(',')}) LIMIT 25`
-        )
-        .all(...allowedTenants) as any[];
+      devs = [db.prepare("SELECT * FROM devices WHERE id = ? AND status = 'online' AND COALESCE(companion_installed, 0) = 1").get(body.deviceId)].filter(Boolean) as any[];
+    } else {
+      const where = ["status = 'online'", "COALESCE(lifecycle_state, 'active') = 'active'", 'COALESCE(companion_installed, 0) = 1'];
+      const params: any[] = [];
+      if (allowedTenants !== null) {
+        if (allowedTenants.length === 0) return { success: true, processed: 0, results: [] };
+        where.push(`tenant_id IN (${allowedTenants.map(() => '?').join(',')})`);
+        params.push(...allowedTenants);
+      }
+      if (requestedTenantId) {
+        where.push('tenant_id = ?');
+        params.push(requestedTenantId);
+      }
+      devs = db.prepare(`SELECT * FROM devices WHERE ${where.join(' AND ')} LIMIT 25`).all(...params) as any[];
     }
     const results: Array<{ deviceId: string; hostname: string; ok: boolean; skippedCount: number; output: string }> = [];
     const matchedRuleTokens = new Set<string>();
@@ -2029,7 +2039,7 @@ fi
     if (tenantId && tenantId !== 'all' && !canUserAccessTenant(user, tenantId)) {
       return reply.code(403).send({ error: 'Forbidden' });
     }
-    return scanShadowItFromInventory(allowedTenants, tenantId);
+    return await scanShadowItFleet(allowedTenants, tenantId, getActorUsername(request));
   });
 
   server.put('/api/shadow-it/:id/status', async (request: any, reply: any) => {
@@ -3215,6 +3225,18 @@ fi
         kind = 'software_deploy';
         const nm = safe.packageName || safe.name;
         action = nm ? `Software: ${nm}` : action;
+      } else if (t === 'patch_scan') {
+        category = 'patches';
+        kind = 'os_patch';
+        action = 'OS Patch Scan';
+      } else if (t === 'third_party_patch') {
+        category = 'patches';
+        kind = 'software_deploy';
+        action = '3rd-Party Auto-Patch';
+      } else if (t === 'shadow_it_scan') {
+        category = 'compliance';
+        kind = 'compliance';
+        action = 'Shadow IT & Rogue Tool Scan';
       } else if (t.includes('patch')) {
         category = 'patches';
         kind = 'os_patch';

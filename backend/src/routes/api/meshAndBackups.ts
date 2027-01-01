@@ -18,6 +18,7 @@ import {
 } from '../../services/updater/agentRollout.js';
 import {
   compileAgentSlotLocally,
+  getAllAgentSlotProgress,
   getAgentSlotUpdatePreflight,
   getAgentSlotsStatus,
   installAgentSlotFromGithub,
@@ -225,6 +226,18 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       return reply;
     }
     const { id } = request.params as { id: string };
+    const existingTenant = db
+      .prepare('SELECT id, name, is_system_sandbox FROM tenants WHERE id = ?')
+      .get(id) as { id: string; name?: string; is_system_sandbox?: number } | undefined;
+    if (!existingTenant) {
+      return reply.status(404).send({ success: false, error: 'Client organization not found.' });
+    }
+    if (id === 't-unassigned' || id === 't-quicksupport' || Number(existingTenant.is_system_sandbox || 0) === 1) {
+      return reply.status(400).send({
+        success: false,
+        error: 'Built-in system client cannot be deleted or offboarded.'
+      });
+    }
     const query = (request.query || {}) as {
       action?: 'uninstall' | 'move_to_unassigned';
       approvalRequestId?: string;
@@ -639,6 +652,15 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
     return {
       fleet: listAgentFleetUpdateStatus(allowedTenants)
     };
+  });
+
+  server.get('/api/updater/progress', async (request) => {
+    const isSuper = Boolean(request.auth?.user && isSuperAdminRole(request.auth.user.role));
+    return systemUpdaterService.getOperationProgress(isSuper);
+  });
+
+  server.get('/api/updater/agent-slots/progress', async () => {
+    return { slots: getAllAgentSlotProgress() };
   });
 
   server.get('/api/updater/agent-slots', async (request) => {
@@ -1158,11 +1180,17 @@ export function registerMeshAndBackupsRoutes(server: FastifyInstance): void {
       soloSuperAdminBreakGlass?: boolean;
     };
     try {
-      const tenantRow = db.prepare('SELECT id, name FROM tenants WHERE id = ?').get(id) as
-        | { id: string; name?: string }
+      const tenantRow = db.prepare('SELECT id, name, is_system_sandbox FROM tenants WHERE id = ?').get(id) as
+        | { id: string; name?: string; is_system_sandbox?: number }
         | undefined;
       if (!tenantRow) {
         return reply.status(400).send({ success: false, error: `Client tenant '${id}' not found.` });
+      }
+      if (id === 't-unassigned' || id === 't-quicksupport' || Number(tenantRow.is_system_sandbox || 0) === 1) {
+        return reply.status(400).send({
+          success: false,
+          error: 'Built-in system client cannot be deleted or offboarded.'
+        });
       }
       const mode = body.mode || 'archive_client';
       const approvalRes = evaluateOrConsumeApproval({

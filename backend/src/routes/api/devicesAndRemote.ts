@@ -4114,6 +4114,63 @@ export function registerDevicesAndRemoteRoutes(server: FastifyInstance): void {
     };
   });
 
+  server.delete('/api/devices/:id/agent-tasks/:taskId', async (request, reply) => {
+    const { id, taskId } = request.params as { id: string; taskId: string };
+    if (!isTechnicianOrAbove(request.auth?.user?.role)) {
+      return reply.status(403).send({ error: 'Technician role required to cancel device tasks.' });
+    }
+    const access = ensureDeviceTenantAccess(request, reply, id);
+    if (!access.allowed || !access.device) return reply;
+
+    const cleanId = taskId.startsWith('at-') ? taskId.slice(3) : taskId;
+    const task = db
+      .prepare('SELECT * FROM agent_tasks WHERE id = ? AND device_id = ?')
+      .get(cleanId, id) as any;
+    if (!task) {
+      return reply.status(404).send({ success: false, error: 'Task not found.' });
+    }
+    if (task.status !== 'queued' && task.status !== 'dispatched' && task.status !== 'cancelled') {
+      return reply.status(409).send({
+        success: false,
+        error: `Cannot cancel task in status '${task.status}'.`
+      });
+    }
+
+    const actor = getActorUsername(request);
+    db.transaction(() => {
+      db.prepare(`
+        UPDATE agent_tasks
+        SET status = 'cancelled',
+            stderr = COALESCE(NULLIF(stderr, ''), ?),
+            completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP)
+        WHERE id = ? AND device_id = ?
+      `).run(`Cancelled by ${actor}`, cleanId, id);
+
+      if (task.task_type === 'enable_wol') {
+        db.prepare(`
+          UPDATE devices
+          SET wol_status = CASE
+            WHEN LOWER(COALESCE(wol_status, '')) IN ('configured', 'enabled') AND wol_configured_at IS NOT NULL
+              THEN wol_status
+            ELSE 'Not Configured'
+          END
+          WHERE id = ?
+        `).run(id);
+      }
+
+      db.prepare(`
+        INSERT INTO audit_logs (id, username, device_id, action, details)
+        VALUES (?, ?, ?, 'Agent Task Cancelled', ?)
+      `).run(
+        `aud-taskc-${crypto.randomUUID().slice(0, 8)}`,
+        actor,
+        id,
+        `Cancelled queued task ${cleanId} (${task.task_type}) on ${access.device.hostname}.`
+      );
+    })();
+    return { success: true, taskId: cleanId, status: 'cancelled' };
+  });
+
   const handleProvisionAmt = async (request: any, reply: any) => {
     const { id } = request.params as { id: string };
     const access = ensureDeviceTenantAccess(request, reply, id);

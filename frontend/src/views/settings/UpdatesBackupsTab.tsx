@@ -145,13 +145,39 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
   const executeLiveUpdate = async () => {
     setInstallingUpdate(true);
     setUpdaterNotice(null);
+    const dispatchOverlay = (active: boolean, label: string, percent: number) => {
+      window.dispatchEvent(
+        new CustomEvent('vitrine:maintenance', {
+          detail: {
+            active,
+            operation: 'update',
+            phase: active ? 'preflight' : 'completed',
+            label,
+            percent,
+            startedAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+            targetVersion:
+              updaterStatus?.channel === 'stable'
+                ? updaterStatus.latestStable?.version || null
+                : updaterStatus?.latestAlpha?.sha || null,
+            actor: null,
+            restarting: false,
+            logs: [],
+            error: null
+          }
+        })
+      );
+    };
     try {
       const res = await executeSystemUpdate();
       if (res.mfaRequired) {
         requestMfaRetry({
           title: 'Step-Up MFA: Execute Live Server Update',
           secretType: 'system_update',
-          onVerified: () => executeLiveUpdate()
+          onVerified: () => {
+            dispatchOverlay(true, 'Starting verified server update...', 5);
+            void executeLiveUpdate();
+          }
         });
         return;
       }
@@ -194,7 +220,27 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
       description: `Install target update (${targetVersion}) now? Vitrine will create an automated pre-update backup (if enabled), apply updates, and restart services with health-check rollback protection.`,
       confirmLabel: 'Install Update',
       variant: 'warning',
-      onConfirm: () => executeLiveUpdate()
+      onConfirm: () => {
+        window.dispatchEvent(
+          new CustomEvent('vitrine:maintenance', {
+            detail: {
+              active: true,
+              operation: 'update',
+              phase: 'preflight',
+              label: 'Starting live server update...',
+              percent: 5,
+              startedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              targetVersion,
+              actor: null,
+              restarting: false,
+              logs: [],
+              error: null
+            }
+          })
+        );
+        void executeLiveUpdate();
+      }
     });
   };
 
@@ -253,7 +299,27 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
         requestMfaRetry({
           title: 'Step-Up MFA: Roll Back Server Update',
           secretType: 'system_rollback',
-          onVerified: () => executeManualRollback()
+          onVerified: () => {
+            window.dispatchEvent(
+              new CustomEvent('vitrine:maintenance', {
+                detail: {
+                  active: true,
+                  operation: 'rollback',
+                  phase: 'preflight',
+                  label: 'Starting verified server rollback...',
+                  percent: 8,
+                  startedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  targetVersion: updaterStatus?.lastCompletedUpdate?.from_version || null,
+                  actor: null,
+                  restarting: false,
+                  logs: [],
+                  error: null
+                }
+              })
+            );
+            void executeManualRollback();
+          }
         });
         return;
       }
@@ -283,7 +349,27 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
       description: `Roll back from v${updaterStatus?.installedVersion || '3.7.0'} (${updaterStatus?.installedCommit || 'HEAD'}) to ${prev?.from_version ? `v${prev.from_version} ` : ''}(${prev?.from_commit || 'previous commit'})${prev?.backup_id ? ` and restore backup ${prev.backup_id}` : ''}?`,
       confirmLabel: 'Execute Rollback',
       variant: 'danger',
-      onConfirm: () => executeManualRollback()
+      onConfirm: () => {
+        window.dispatchEvent(
+          new CustomEvent('vitrine:maintenance', {
+            detail: {
+              active: true,
+              operation: 'rollback',
+              phase: 'preflight',
+              label: 'Starting server rollback...',
+              percent: 8,
+              startedAt: new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
+              targetVersion: prev?.from_version || prev?.from_commit || null,
+              actor: null,
+              restarting: false,
+              logs: [],
+              error: null
+            }
+          })
+        );
+        void executeManualRollback();
+      }
     });
   };
 

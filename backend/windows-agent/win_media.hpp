@@ -8,6 +8,8 @@
 #include "win_h264.hpp"
 #include "win_privacy.hpp"
 #include <dxgi1_2.h>
+#include <climits>
+#include <unordered_map>
 
 #ifndef PW_RENDERFULLCONTENT
 #define PW_RENDERFULLCONTENT 0x00000002
@@ -71,6 +73,13 @@ class WinDxgiDuplicator {
     dupLeft = 0; dupTop = 0; dupW = 0; dupH = 0;
     stagingW = 0; stagingH = 0;
     hasCached = false;
+    ptrVisible = false;
+    ptrX = 0;
+    ptrY = 0;
+    hasPtrPos = false;
+    ptrShapeBuf.clear();
+    ptrShapeInfo = {};
+    hasPtrShape = false;
   }
 
   Status capture(int srcLeft, int srcTop, int srcW, int srcH, int outW, int outH, std::vector<uint8_t>& outBuf) {
@@ -97,6 +106,32 @@ class WinDxgiDuplicator {
     if (FAILED(hr) || !res) {
       release();
       return Status::Failed;
+    }
+
+    if (fi.LastMouseUpdateTime.QuadPart != 0) {
+      ptrVisible = (fi.PointerPosition.Visible != FALSE);
+      ptrX = fi.PointerPosition.Position.x;
+      ptrY = fi.PointerPosition.Position.y;
+      hasPtrPos = true;
+      if (fi.PointerShapeBufferSize > 0 && fi.PointerShapeBufferSize <= 4u * 1024u * 1024u) {
+        ptrShapeBuf.resize(fi.PointerShapeBufferSize);
+        UINT reqSize = 0;
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO nextInfo{};
+        if (SUCCEEDED(dup->GetFramePointerShape(fi.PointerShapeBufferSize, ptrShapeBuf.data(), &reqSize, &nextInfo))) {
+          ptrShapeInfo = nextInfo;
+          ptrShapeBuf.resize(reqSize);
+          hasPtrShape = true;
+          ++ptrShapeGen;
+        }
+      }
+    }
+
+    if (fi.LastPresentTime.QuadPart == 0 &&
+        hasCached && cachedW == outW && cachedH == outH &&
+        outBuf.size() == static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u) {
+      res->Release();
+      dup->ReleaseFrame();
+      return Status::Unchanged;
     }
 
     ID3D11Texture2D* tex = nullptr;
@@ -174,6 +209,139 @@ class WinDxgiDuplicator {
     return hasCached && cachedW == outW && cachedH == outH;
   }
 
+  bool isPointerVisible() const { return ptrVisible; }
+  bool hasPointerPosition() const { return hasPtrPos; }
+  int pointerX() const { return ptrX; }
+  int pointerY() const { return ptrY; }
+  bool hasPointerShape() const { return hasPtrShape && !ptrShapeBuf.empty(); }
+  uint64_t pointerShapeGen() const { return ptrShapeGen; }
+
+  bool drawPointerOntoBgra(uint8_t* bgra, int outW, int outH, int srcW, int srcH) const {
+    if (!bgra || outW <= 0 || outH <= 0 || srcW <= 0 || srcH <= 0) return false;
+    if (!ptrVisible || !hasPtrPos || !hasPtrShape || ptrShapeBuf.empty()) return false;
+    const int shapeW = static_cast<int>(ptrShapeInfo.Width);
+    const int rawH = static_cast<int>(ptrShapeInfo.Height);
+    const int pitch = static_cast<int>(ptrShapeInfo.Pitch);
+    if (shapeW <= 0 || rawH <= 0 || pitch <= 0) return false;
+
+    const double scaleX = static_cast<double>(outW) / static_cast<double>(std::max(1, srcW));
+    const double scaleY = static_cast<double>(outH) / static_cast<double>(std::max(1, srcH));
+    const int baseX = static_cast<int>(std::llround(static_cast<double>(ptrX) * scaleX));
+    const int baseY = static_cast<int>(std::llround(static_cast<double>(ptrY) * scaleY));
+
+    auto putMonochrome = [&]() -> bool {
+      const int shapeH = rawH / 2;
+      if (shapeH <= 0) return false;
+      const size_t needed = static_cast<size_t>(pitch) * static_cast<size_t>(shapeH) * 2u;
+      if (ptrShapeBuf.size() < needed) return false;
+      const int drawW = std::max(1, static_cast<int>(std::llround(static_cast<double>(shapeW) * scaleX)));
+      const int drawH = std::max(1, static_cast<int>(std::llround(static_cast<double>(shapeH) * scaleY)));
+      const uint8_t* andPlane = ptrShapeBuf.data();
+      const uint8_t* xorPlane = ptrShapeBuf.data() + static_cast<size_t>(pitch) * static_cast<size_t>(shapeH);
+      for (int dy = 0; dy < drawH; ++dy) {
+        int py = baseY + dy;
+        if (py < 0 || py >= outH) continue;
+        int sy = (dy * shapeH) / drawH;
+        const uint8_t* andRow = andPlane + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
+        const uint8_t* xorRow = xorPlane + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
+        uint32_t* dstRow = reinterpret_cast<uint32_t*>(bgra + static_cast<size_t>(py) * static_cast<size_t>(outW) * 4u);
+        for (int dx = 0; dx < drawW; ++dx) {
+          int px = baseX + dx;
+          if (px < 0 || px >= outW) continue;
+          int sx = (dx * shapeW) / drawW;
+          uint8_t mask = static_cast<uint8_t>(0x80u >> (sx & 7));
+          bool andBit = (andRow[sx >> 3] & mask) != 0;
+          bool xorBit = (xorRow[sx >> 3] & mask) != 0;
+          if (!andBit) {
+            dstRow[px] = xorBit ? 0xFFFFFFFFu : 0xFF000000u;
+          } else if (xorBit) {
+            dstRow[px] = (dstRow[px] ^ 0x00FFFFFFu) | 0xFF000000u;
+          }
+        }
+      }
+      return true;
+    };
+
+    if (ptrShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+      return putMonochrome();
+    }
+
+    const size_t needed = static_cast<size_t>(pitch) * static_cast<size_t>(rawH);
+    if (ptrShapeBuf.size() < needed) return false;
+    const int drawW = std::max(1, static_cast<int>(std::llround(static_cast<double>(shapeW) * scaleX)));
+    const int drawH = std::max(1, static_cast<int>(std::llround(static_cast<double>(rawH) * scaleY)));
+
+    if (ptrShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+      for (int dy = 0; dy < drawH; ++dy) {
+        int py = baseY + dy;
+        if (py < 0 || py >= outH) continue;
+        int sy = (dy * rawH) / drawH;
+        const uint8_t* srcRow = ptrShapeBuf.data() + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
+        uint8_t* dstRow = bgra + static_cast<size_t>(py) * static_cast<size_t>(outW) * 4u;
+        for (int dx = 0; dx < drawW; ++dx) {
+          int px = baseX + dx;
+          if (px < 0 || px >= outW) continue;
+          int sx = (dx * shapeW) / drawW;
+          const uint8_t* sp = srcRow + static_cast<size_t>(sx) * 4u;
+          uint8_t a = sp[3];
+          if (a == 0) continue;
+          uint8_t* dp = dstRow + static_cast<size_t>(px) * 4u;
+          if (a == 255) {
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp[3] = 255;
+          } else {
+            uint32_t invA = 255u - a;
+            bool premul = (sp[0] <= a && sp[1] <= a && sp[2] <= a);
+            if (premul) {
+              dp[0] = static_cast<uint8_t>(std::min<uint32_t>(255u, sp[0] + (dp[0] * invA + 127u) / 255u));
+              dp[1] = static_cast<uint8_t>(std::min<uint32_t>(255u, sp[1] + (dp[1] * invA + 127u) / 255u));
+              dp[2] = static_cast<uint8_t>(std::min<uint32_t>(255u, sp[2] + (dp[2] * invA + 127u) / 255u));
+            } else {
+              dp[0] = static_cast<uint8_t>((sp[0] * a + dp[0] * invA + 127u) / 255u);
+              dp[1] = static_cast<uint8_t>((sp[1] * a + dp[1] * invA + 127u) / 255u);
+              dp[2] = static_cast<uint8_t>((sp[2] * a + dp[2] * invA + 127u) / 255u);
+            }
+            dp[3] = 255;
+          }
+        }
+      }
+      return true;
+    }
+
+    if (ptrShapeInfo.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+      for (int dy = 0; dy < drawH; ++dy) {
+        int py = baseY + dy;
+        if (py < 0 || py >= outH) continue;
+        int sy = (dy * rawH) / drawH;
+        const uint8_t* srcRow = ptrShapeBuf.data() + static_cast<size_t>(sy) * static_cast<size_t>(pitch);
+        uint8_t* dstRow = bgra + static_cast<size_t>(py) * static_cast<size_t>(outW) * 4u;
+        for (int dx = 0; dx < drawW; ++dx) {
+          int px = baseX + dx;
+          if (px < 0 || px >= outW) continue;
+          int sx = (dx * shapeW) / drawW;
+          const uint8_t* sp = srcRow + static_cast<size_t>(sx) * 4u;
+          uint8_t* dp = dstRow + static_cast<size_t>(px) * 4u;
+          if (sp[3] == 0) {
+            dp[0] = sp[0];
+            dp[1] = sp[1];
+            dp[2] = sp[2];
+            dp[3] = 255;
+          } else {
+            dp[0] ^= sp[0];
+            dp[1] ^= sp[1];
+            dp[2] ^= sp[2];
+            dp[3] = 255;
+          }
+        }
+      }
+      return true;
+    }
+
+    return false;
+  }
+
  private:
   ID3D11Device* dev = nullptr;
   ID3D11DeviceContext* ctx = nullptr;
@@ -183,6 +351,14 @@ class WinDxgiDuplicator {
   int stagingW = 0, stagingH = 0;
   int cachedW = 0, cachedH = 0;
   bool hasCached = false;
+  bool ptrVisible = false;
+  int ptrX = 0;
+  int ptrY = 0;
+  bool hasPtrPos = false;
+  std::vector<uint8_t> ptrShapeBuf;
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO ptrShapeInfo{};
+  bool hasPtrShape = false;
+  uint64_t ptrShapeGen = 0;
 
   bool init(int srcLeft, int srcTop, int srcW, int srcH, const GUID& iidDxgiDev, const GUID& iidDxgiOut1) {
     release();
@@ -564,6 +740,13 @@ class WinMediaSessionManager {
   RECT ghostDragStartWinRc{};
   int ghostCursorX = -1;
   int ghostCursorY = -1;
+  volatile LONG hasInjectedMouse = 0;
+  volatile LONG lastInjectedScrX = 0;
+  volatile LONG lastInjectedScrY = 0;
+  uint64_t lastGhostLClickTick = 0;
+  int lastGhostLClickX = -1000;
+  int lastGhostLClickY = -1000;
+  HWND lastGhostLClickHwnd = nullptr;
   struct GhostWindowAction {
     std::string action;
     std::string windowId;
@@ -1021,6 +1204,7 @@ class WinMediaSessionManager {
     InterlockedExchange(&lockFps, msg.getBool("lockFps", false) ? 1L : 0L);
     InterlockedExchange(&activeMonitorIndex, static_cast<LONG>(std::max<int64_t>(-1, std::min<int64_t>(32, msg.getInt("monitorIndex", 0)))));
     InterlockedExchange(&showRemoteCursor, msg.getBool("showRemoteCursor", true) ? 1L : 0L);
+    InterlockedExchange(&hasInjectedMouse, 0L);
     InterlockedExchange(&monitorStatusDirty, 0);
     LONG reqCodecId = parseCodecId(msg.getStr("codec", "jpeg"));
     InterlockedExchange(&useH264, reqCodecId);
@@ -1412,6 +1596,23 @@ class WinMediaSessionManager {
     std::vector<HWND> taskbarHwnds;
   };
 
+  static bool isGhostShellOrPopupHost(HWND hwnd, const wchar_t* cls) {
+    if (_wcsicmp(cls, L"Progman") == 0 ||
+        _wcsicmp(cls, L"WorkerW") == 0 ||
+        _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+        _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+        _wcsicmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+        _wcsicmp(cls, L"Microsoft.UI.Content.PopupWindowSiteBridge") == 0 ||
+        _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+      return true;
+    }
+    wchar_t titleBuf[64]{};
+    if (GetWindowTextW(hwnd, titleBuf, 63) > 0 && _wcsicmp(titleBuf, L"PopupHost") == 0) {
+      return true;
+    }
+    return false;
+  }
+
   static BOOL CALLBACK collectGhostAllWindowsProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<GhostCombinedEnumCtx*>(lParam);
     if (!IsWindowVisible(hwnd)) return TRUE;
@@ -1423,14 +1624,19 @@ class WinMediaSessionManager {
     bool isPopupOrMenu = isGhostPopupOrMenuClass(cls);
     int tLen = GetWindowTextLengthW(hwnd);
     bool iconic = (IsIconic(hwnd) != FALSE);
+    bool isShellOrPopupHost = isGhostShellOrPopupHost(hwnd, cls);
+    bool isDialog = (_wcsicmp(cls, L"#32770") == 0);
+    bool hasOwner = (GetWindow(hwnd, GW_OWNER) != nullptr);
 
-    if ((!isPopupOrMenu || _wcsicmp(cls, L"#32770") == 0) &&
+    if (!isShellOrPopupHost &&
+        (!isPopupOrMenu || isDialog) &&
         !(exStyle & WS_EX_TOOLWINDOW) &&
+        (!hasOwner || isDialog) &&
         (tLen > 0 || iconic)) {
       ctx->taskbarHwnds.push_back(hwnd);
     }
 
-    if (!iconic) {
+    if (!iconic && _wcsicmp(cls, L"Progman") != 0 && _wcsicmp(cls, L"WorkerW") != 0) {
       if (!(exStyle & WS_EX_TOOLWINDOW) || isPopupOrMenu || tLen > 0) {
         RECT rc{};
         if (GetWindowRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
@@ -1575,15 +1781,18 @@ class WinMediaSessionManager {
       wchar_t winDir[MAX_PATH]{};
       UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
       std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\"";
+      // /separate opens a standalone File Explorer window at This PC without starting the desktop shell
+      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate,::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
     }
     if (cLow == "mmc" || cLow == "mmc.exe") {
       return L"\"" + getSystemBinaryPath(L"mmc.exe") + L"\"";
     }
     if (cLow == "control" || cLow == "control.exe") {
-      std::wstring ctrlExe = getSystemBinaryPath(L"control.exe");
-      if (fileExists(ctrlExe)) return L"\"" + ctrlExe + L"\"";
-      return L"\"" + getSystemBinaryPath(L"rundll32.exe") + L"\" \"" + getSystemBinaryPath(L"shell32.dll") + L"\",Control_RunDLL";
+      wchar_t winDir[MAX_PATH]{};
+      UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
+      std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
+      // Launch Control Panel via standalone explorer /separate so it opens cleanly on Win11 without Progman
+      return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate,::{26EE0668-A00A-44D7-9371-BEB064C98683}";
     }
     if (cLow == "msiexec" || cLow == "msiexec.exe") {
       return L"\"" + getSystemBinaryPath(L"msiexec.exe") + L"\"";
@@ -1848,6 +2057,10 @@ class WinMediaSessionManager {
           (static_cast<double>(cy) / static_cast<double>(std::max(1, outH - 1))) *
           static_cast<double>(std::max(1, srcH - 1))));
 
+      InterlockedExchange(&lastInjectedScrX, static_cast<LONG>(absX));
+      InterlockedExchange(&lastInjectedScrY, static_cast<LONG>(absY));
+      InterlockedExchange(&hasInjectedMouse, 1L);
+
       int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
       int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
       int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -2083,8 +2296,18 @@ class WinMediaSessionManager {
       POINT cpt = screenPt;
       ScreenToClient(cur, &cpt);
       HWND next = RealChildWindowFromPoint(cur, cpt);
+      if (next && next != cur) {
+        LONG_PTR ex = GetWindowLongPtrW(next, GWL_EXSTYLE);
+        if (ex & WS_EX_TRANSPARENT) {
+          next = nullptr;
+        } else {
+          DWORD_PTR ht = HTCLIENT;
+          SendMessageTimeoutW(next, WM_NCHITTEST, 0, MAKELPARAM(screenPt.x, screenPt.y), SMTO_ABORTIFHUNG, 40, &ht);
+          if (static_cast<LRESULT>(ht) == HTTRANSPARENT) next = nullptr;
+        }
+      }
       if (!next || next == cur || !IsWindowVisible(next) || !IsWindowEnabled(next)) {
-        HWND fallback = ChildWindowFromPointEx(cur, cpt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+        HWND fallback = ChildWindowFromPointEx(cur, cpt, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT);
         if (fallback && fallback != cur) {
           next = fallback;
         } else {
@@ -2144,6 +2367,17 @@ class WinMediaSessionManager {
       setWinClipboardUtf8(ev.text);
       return;
     }
+
+    int px = (outW > 0 && canvasW > 0) ? (ev.x * canvasW) / outW : ev.x;
+    int py = (outH > 0 && canvasH > 0) ? (ev.y * canvasH) / outH : ev.y;
+    POINT screenPt{ px, py };
+
+    // Always track cursor position even when zero Ghost windows are open
+    if (ev.kind == "mouse_move" || ev.kind == "mouse_down" || ev.kind == "mouse_up" || ev.kind == "mouse_wheel") {
+      ghostCursorX = px;
+      ghostCursorY = py;
+    }
+
     if (hwnds.empty()) return;
 
     if (ev.kind == "combo") {
@@ -2164,10 +2398,6 @@ class WinMediaSessionManager {
       }
       return;
     }
-
-    int px = (outW > 0 && canvasW > 0) ? (ev.x * canvasW) / outW : ev.x;
-    int py = (outH > 0 && canvasH > 0) ? (ev.y * canvasH) / outH : ev.y;
-    POINT screenPt{ px, py };
 
     if (ghostDragging) {
       if (ev.kind == "mouse_move") {
@@ -2237,9 +2467,10 @@ class WinMediaSessionManager {
           PostMessageW(topHit, WM_SYSCOMMAND, IsZoomed(topHit) ? SC_RESTORE : SC_MAXIMIZE, MAKELPARAM(px, py));
           return;
         }
-        if (htRes == HTMENU) {
+        if (htRes == HTMENU || htRes == HTSYSMENU ||
+            (htRes >= HTLEFT && htRes <= HTBOTTOMRIGHT)) {
           activateGhostWindowAndFocus(topHit, topHit);
-          PostMessageW(topHit, WM_NCLBUTTONDOWN, HTMENU, MAKELPARAM(px, py));
+          PostMessageW(topHit, WM_NCLBUTTONDOWN, htRes, MAKELPARAM(px, py));
           return;
         }
       }
@@ -2255,10 +2486,38 @@ class WinMediaSessionManager {
         activateGhostWindowAndFocus(topHit, child);
         UINT msg = (ev.button == "right") ? WM_RBUTTONDOWN : (ev.button == "middle") ? WM_MBUTTONDOWN : WM_LBUTTONDOWN;
         WPARAM wp = (ev.button == "right") ? MK_RBUTTON : (ev.button == "middle") ? MK_MBUTTON : MK_LBUTTON;
-        PostMessageW(child, msg, wp, lp);
+        DWORD_PTR maRes = MA_ACTIVATE;
+        SendMessageTimeoutW(topHit, WM_MOUSEACTIVATE, reinterpret_cast<WPARAM>(topHit), MAKELPARAM(HTCLIENT, msg), SMTO_ABORTIFHUNG, 50, &maRes);
+        PostMessageW(child, WM_SETCURSOR, reinterpret_cast<WPARAM>(child), MAKELPARAM(HTCLIENT, msg));
+        if (ev.button != "right" && ev.button != "middle") {
+          uint64_t nowTick = GetTickCount64();
+          DWORD dblMs = GetDoubleClickTime();
+          if (child == lastGhostLClickHwnd &&
+              nowTick - lastGhostLClickTick <= dblMs &&
+              std::abs(px - lastGhostLClickX) <= 4 &&
+              std::abs(py - lastGhostLClickY) <= 4) {
+            PostMessageW(child, WM_LBUTTONDBLCLK, wp, lp);
+            lastGhostLClickTick = 0;
+          } else {
+            PostMessageW(child, msg, wp, lp);
+            lastGhostLClickTick = nowTick;
+            lastGhostLClickX = px;
+            lastGhostLClickY = py;
+            lastGhostLClickHwnd = child;
+          }
+        } else {
+          PostMessageW(child, msg, wp, lp);
+        }
       } else if (ev.kind == "mouse_up") {
         UINT msg = (ev.button == "right") ? WM_RBUTTONUP : (ev.button == "middle") ? WM_MBUTTONUP : WM_LBUTTONUP;
         PostMessageW(child, msg, 0, lp);
+        if (ev.button == "right") {
+          wchar_t cCls[64]{};
+          GetClassNameW(child, cCls, 63);
+          if (_wcsicmp(cCls, L"#32768") != 0) {
+            PostMessageW(child, WM_CONTEXTMENU, reinterpret_cast<WPARAM>(child), MAKELPARAM(px, py));
+          }
+        }
       } else if (ev.kind == "mouse_wheel") {
         short delta = static_cast<short>(ev.deltaY < 0 ? WHEEL_DELTA : -WHEEL_DELTA);
         PostMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, delta), MAKELPARAM(px, py));
@@ -2351,7 +2610,7 @@ class WinMediaSessionManager {
     return hash;
   }
 
-  void sendEncodedFrame(const uint8_t* bgra, int w, int h, int stride) {
+  void sendEncodedFrame(const uint8_t* bgra, int w, int h, int stride, bool forceSend = false) {
     if (activeSessionId.empty()) return;
     if (hDirectPipeUp == INVALID_HANDLE_VALUE && (!wsPtr || !wsPtr->isConnected())) return;
 
@@ -2360,6 +2619,7 @@ class WinMediaSessionManager {
     bool forceKey = (InterlockedExchange(&forceKeyFrame, 0) != 0);
     bool cfrLocked = (InterlockedCompareExchange(&lockFps, 0, 0) != 0);
     if (!forceKey &&
+        !forceSend &&
         !cfrLocked &&
         frameHash != 0 &&
         frameHash == lastFrameHash &&
@@ -2556,12 +2816,6 @@ class WinMediaSessionManager {
     HGDIOBJ oldDibBmp = nullptr;
     void* pBits = nullptr;
 
-    HDC ghostWdc = nullptr;
-    HBITMAP ghostWbmp = nullptr;
-    HGDIOBJ ghostOldBmp = nullptr;
-    int ghostBmpW = 0;
-    int ghostBmpH = 0;
-
     HDC ghostStageDc = nullptr;
     HBITMAP ghostStageBmp = nullptr;
     HGDIOBJ ghostStageOldBmp = nullptr;
@@ -2595,29 +2849,6 @@ class WinMediaSessionManager {
       dibW = w;
       dibH = h;
       return (memDc && hBmp && pBits);
-    };
-
-    auto ensureGhostScratch = [&](int ww, int wh) -> bool {
-      if (ww <= 0 || wh <= 0 || !memDc) return false;
-      if (!ghostWdc) ghostWdc = CreateCompatibleDC(memDc);
-      if (!ghostWdc) return false;
-      if (ghostWbmp && ghostBmpW >= ww && ghostBmpH >= wh) return true;
-      if (ghostOldBmp) {
-        SelectObject(ghostWdc, ghostOldBmp);
-        ghostOldBmp = nullptr;
-      }
-      if (ghostWbmp) {
-        DeleteObject(ghostWbmp);
-        ghostWbmp = nullptr;
-      }
-      HDC screenDc = GetDC(nullptr);
-      ghostWbmp = CreateCompatibleBitmap(screenDc ? screenDc : memDc, ww, wh);
-      if (screenDc) ReleaseDC(nullptr, screenDc);
-      if (!ghostWbmp) return false;
-      ghostOldBmp = SelectObject(ghostWdc, ghostWbmp);
-      ghostBmpW = ww;
-      ghostBmpH = wh;
-      return true;
     };
 
     auto ensureGhostStage = [&](int cw, int ch) -> bool {
@@ -2659,11 +2890,61 @@ class WinMediaSessionManager {
       if (hInputThread) SetThreadPriority(hInputThread, THREAD_PRIORITY_ABOVE_NORMAL);
     }
 
+    struct GhostWinSurface {
+      HDC dc = nullptr;
+      HBITMAP bmp = nullptr;
+      HGDIOBJ oldBmp = nullptr;
+      int w = 0;
+      int h = 0;
+      uint64_t lastCaptureTick = 0;
+      bool valid = false;
+    };
+    std::unordered_map<HWND, GhostWinSurface> ghostWinCache;
+    size_t bgRefreshCursor = 0;
+
+    auto releaseGhostSurface = [](GhostWinSurface& s) {
+      if (s.dc && s.oldBmp) {
+        SelectObject(s.dc, s.oldBmp);
+        s.oldBmp = nullptr;
+      }
+      if (s.bmp) { DeleteObject(s.bmp); s.bmp = nullptr; }
+      if (s.dc) { DeleteDC(s.dc); s.dc = nullptr; }
+      s.w = 0;
+      s.h = 0;
+      s.valid = false;
+    };
+
+    auto ensureGhostWinSurface = [&](HWND hw, int ww, int wh) -> GhostWinSurface& {
+      auto& s = ghostWinCache[hw];
+      if (s.dc && s.bmp && s.w == ww && s.h == wh) return s;
+      releaseGhostSurface(s);
+      HDC screenDc = GetDC(nullptr);
+      s.dc = CreateCompatibleDC(screenDc ? screenDc : memDc);
+      s.bmp = CreateCompatibleBitmap(screenDc ? screenDc : memDc, ww, wh);
+      if (screenDc) ReleaseDC(nullptr, screenDc);
+      if (s.dc && s.bmp) {
+        s.oldBmp = SelectObject(s.dc, s.bmp);
+        s.w = ww;
+        s.h = wh;
+        RECT fillRc{0, 0, ww, wh};
+        if (ghostBgBrush) FillRect(s.dc, &fillRc, ghostBgBrush);
+      }
+      return s;
+    };
+
     WinHighResTimerGuard timerGuard;
     WinDxgiDuplicator dxgiDup;
     std::vector<uint8_t> dxgiBuf;
     bool dxgiDisabled = false;
     int dxgiFailStreak = 0;
+    bool pBitsValidForDxgi = false;
+    int pBitsDxgiW = 0;
+    int pBitsDxgiH = 0;
+    bool lastCurShowOpt = true;
+    bool lastCurVisible = false;
+    int lastCurX = INT_MIN;
+    int lastCurY = INT_MIN;
+    uint64_t lastCurShapeKey = 0;
     uint64_t nextCaptureUs = 0;
     int lastPacedFps = 0;
     uint64_t lastGhostWinJsonTick = 0;
@@ -2767,6 +3048,7 @@ class WinMediaSessionManager {
               lastFrameHash = 0;
               lastHashW = 0;
               lastHashH = 0;
+              pBitsValidForDxgi = false;
               InterlockedExchange(&inputDeskDirty, 1);
               if (hInputEvent) SetEvent(hInputEvent);
               InterlockedExchange(&forceKeyFrame, 1);
@@ -2837,56 +3119,189 @@ class WinMediaSessionManager {
           }
         }
 
+        struct CursorSnap {
+          bool showOpt = true;
+          bool visible = false;
+          bool useDxgi = false;
+          int x = 0;
+          int y = 0;
+          HCURSOR hCur = nullptr;
+          uint64_t shapeKey = 0;
+        };
+
+        auto sampleInteractiveCursor = [&](bool allowDxgi) -> CursorSnap {
+          CursorSnap snap{};
+          snap.showOpt = (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0);
+          if (!snap.showOpt) return snap;
+
+          if (allowDxgi && dxgiDup.isPointerVisible() && dxgiDup.hasPointerShape() && dxgiDup.hasPointerPosition()) {
+            snap.visible = true;
+            snap.useDxgi = true;
+            snap.x = dxgiDup.pointerX();
+            snap.y = dxgiDup.pointerY();
+            snap.shapeKey = (dxgiDup.pointerShapeGen() << 1) | 1ULL;
+            return snap;
+          }
+
+          CURSORINFO ci{};
+          ci.cbSize = sizeof(ci);
+          BOOL ciOk = GetCursorInfo(&ci);
+          POINT pt{};
+          BOOL ptOk = GetCursorPos(&pt);
+
+          bool headlessOrSuppressed = (GetSystemMetrics(SM_MOUSEPRESENT) == 0) ||
+                                      (ciOk && (ci.flags & 0x00000002u) != 0);
+          bool injectedActive = (InterlockedCompareExchange(&hasInjectedMouse, 0, 0) != 0);
+          bool shouldShow = (ciOk && (ci.flags & CURSOR_SHOWING) != 0) || headlessOrSuppressed || injectedActive;
+          if (!shouldShow) return snap;
+
+          int sx = 0, sy = 0;
+          if (ciOk) {
+            sx = ci.ptScreenPos.x;
+            sy = ci.ptScreenPos.y;
+          } else if (ptOk) {
+            sx = pt.x;
+            sy = pt.y;
+          } else if (injectedActive) {
+            sx = static_cast<int>(InterlockedCompareExchange(&lastInjectedScrX, 0, 0));
+            sy = static_cast<int>(InterlockedCompareExchange(&lastInjectedScrY, 0, 0));
+          } else {
+            return snap;
+          }
+
+          if (sx < srcLeft || sx >= srcLeft + srcW || sy < srcTop || sy >= srcTop + srcH) {
+            return snap;
+          }
+
+          static HCURSOR s_fallbackArrow = LoadCursorW(nullptr, IDC_ARROW);
+          HCURSOR hCur = (ciOk && ci.hCursor != nullptr) ? ci.hCursor : s_fallbackArrow;
+          if (!hCur) return snap;
+
+          snap.visible = true;
+          snap.useDxgi = false;
+          snap.x = sx;
+          snap.y = sy;
+          snap.hCur = hCur;
+          snap.shapeKey = (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hCur)) << 1);
+          return snap;
+        };
+
+        auto drawGdiCursorToMemDc = [&](const CursorSnap& snap) {
+          if (!snap.visible || !snap.hCur || !memDc) return;
+          int xHot = 0, yHot = 0;
+          ICONINFO ii{};
+          if (GetIconInfo(snap.hCur, &ii)) {
+            xHot = static_cast<int>(ii.xHotspot);
+            yHot = static_cast<int>(ii.yHotspot);
+            if (ii.hbmMask) DeleteObject(ii.hbmMask);
+            if (ii.hbmColor) DeleteObject(ii.hbmColor);
+          }
+          int drawX = static_cast<int>(std::llround(
+              (static_cast<double>(snap.x - xHot - srcLeft) * static_cast<double>(outW)) /
+              static_cast<double>(std::max(1, srcW))));
+          int drawY = static_cast<int>(std::llround(
+              (static_cast<double>(snap.y - yHot - srcTop) * static_cast<double>(outH)) /
+              static_cast<double>(std::max(1, srcH))));
+          int sysCw = std::max(16, GetSystemMetrics(SM_CXCURSOR));
+          int sysCh = std::max(16, GetSystemMetrics(SM_CYCURSOR));
+          int drawW = std::max(12, static_cast<int>(std::llround(
+              (static_cast<double>(sysCw) * static_cast<double>(outW)) /
+              static_cast<double>(std::max(1, srcW)))));
+          int drawH = std::max(12, static_cast<int>(std::llround(
+              (static_cast<double>(sysCh) * static_cast<double>(outH)) /
+              static_cast<double>(std::max(1, srcH)))));
+          if (!DrawIconEx(memDc, drawX, drawY, snap.hCur, drawW, drawH, 0, nullptr, DI_NORMAL)) {
+            static HCURSOR s_fallbackArrow = LoadCursorW(nullptr, IDC_ARROW);
+            if (s_fallbackArrow && snap.hCur != s_fallbackArrow) {
+              DrawIconEx(memDc, drawX, drawY, s_fallbackArrow, drawW, drawH, 0, nullptr, DI_NORMAL);
+            }
+          }
+        };
+
+        auto isCursorChanged = [&](const CursorSnap& snap) -> bool {
+          return (snap.showOpt != lastCurShowOpt) ||
+                 (snap.visible != lastCurVisible) ||
+                 (snap.visible && (snap.x != lastCurX || snap.y != lastCurY || snap.shapeKey != lastCurShapeKey));
+        };
+
+        auto updateLastCursor = [&](const CursorSnap& snap) {
+          lastCurShowOpt = snap.showOpt;
+          lastCurVisible = snap.visible;
+          lastCurX = snap.visible ? snap.x : INT_MIN;
+          lastCurY = snap.visible ? snap.y : INT_MIN;
+          lastCurShapeKey = snap.visible ? snap.shapeKey : 0;
+        };
+
         bool sentViaDxgi = false;
         if (monIdx >= 0 && !dxgiDisabled) {
           WinDxgiDuplicator::Status dSt = dxgiDup.capture(srcLeft, srcTop, srcW, srcH, outW, outH, dxgiBuf);
           if (dSt == WinDxgiDuplicator::Status::CapturedNew && dxgiBuf.size() == static_cast<size_t>(outW) * static_cast<size_t>(outH) * 4u) {
             dxgiFailStreak = 0;
             bltFailStreak = 0;
-            if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0 && ensureDib(outW, outH)) {
+            CursorSnap snap = sampleInteractiveCursor(true);
+            bool curChanged = isCursorChanged(snap);
+            if (snap.visible && ensureDib(outW, outH)) {
               std::memcpy(pBits, dxgiBuf.data(), dxgiBuf.size());
-              CURSORINFO ci{};
-              ci.cbSize = sizeof(ci);
-              if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr) {
-                if (ci.ptScreenPos.x >= srcLeft && ci.ptScreenPos.x < srcLeft + srcW &&
-                    ci.ptScreenPos.y >= srcTop && ci.ptScreenPos.y < srcTop + srcH) {
-                  int xHot = 0, yHot = 0;
-                  ICONINFO ii{};
-                  if (GetIconInfo(ci.hCursor, &ii)) {
-                    xHot = static_cast<int>(ii.xHotspot);
-                    yHot = static_cast<int>(ii.yHotspot);
-                    if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                    if (ii.hbmColor) DeleteObject(ii.hbmColor);
-                  }
-                  int drawX = static_cast<int>(std::llround((static_cast<double>(ci.ptScreenPos.x - xHot - srcLeft) * outW) / std::max(1, srcW)));
-                  int drawY = static_cast<int>(std::llround((static_cast<double>(ci.ptScreenPos.y - yHot - srcTop) * outH) / std::max(1, srcH)));
-                  int drawW = std::max(12, static_cast<int>(std::llround((static_cast<double>(std::max(16, GetSystemMetrics(SM_CXCURSOR))) * outW) / std::max(1, srcW))));
-                  int drawH = std::max(12, static_cast<int>(std::llround((static_cast<double>(std::max(16, GetSystemMetrics(SM_CYCURSOR))) * outH) / std::max(1, srcH))));
-                  DrawIconEx(memDc, drawX, drawY, ci.hCursor, drawW, drawH, 0, nullptr, DI_NORMAL);
+              if (snap.useDxgi) {
+                if (!dxgiDup.drawPointerOntoBgra(static_cast<uint8_t*>(pBits), outW, outH, srcW, srcH)) {
+                  drawGdiCursorToMemDc(snap);
                   GdiFlush();
                 }
+              } else {
+                drawGdiCursorToMemDc(snap);
+                GdiFlush();
               }
-              sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4);
+              pBitsValidForDxgi = true;
+              pBitsDxgiW = outW;
+              pBitsDxgiH = outH;
+              sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4, curChanged);
             } else {
-              sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4);
+              pBitsValidForDxgi = false;
+              sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4, curChanged);
             }
+            updateLastCursor(snap);
             sentViaDxgi = true;
           } else if (dSt == WinDxgiDuplicator::Status::Unchanged && dxgiDup.hasCachedFrame(outW, outH)) {
             dxgiFailStreak = 0;
             bltFailStreak = 0;
+            CursorSnap snap = sampleInteractiveCursor(true);
+            bool curChanged = isCursorChanged(snap);
             bool cfrOn = (InterlockedCompareExchange(&lockFps, 0, 0) != 0);
             bool needKeepalive = (lastFrameSentTick != 0 && (GetTickCount64() - lastFrameSentTick) >= 1000ULL);
             bool forceKeyNow = (InterlockedCompareExchange(&forceKeyFrame, 0, 0) != 0);
-            if (cfrOn || needKeepalive || forceKeyNow) {
-              sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4);
+            if (curChanged || cfrOn || needKeepalive || forceKeyNow) {
+              if (snap.visible && ensureDib(outW, outH)) {
+                if (curChanged || !pBitsValidForDxgi || pBitsDxgiW != outW || pBitsDxgiH != outH) {
+                  std::memcpy(pBits, dxgiBuf.data(), dxgiBuf.size());
+                  if (snap.useDxgi) {
+                    if (!dxgiDup.drawPointerOntoBgra(static_cast<uint8_t*>(pBits), outW, outH, srcW, srcH)) {
+                      drawGdiCursorToMemDc(snap);
+                      GdiFlush();
+                    }
+                  } else {
+                    drawGdiCursorToMemDc(snap);
+                    GdiFlush();
+                  }
+                  pBitsValidForDxgi = true;
+                  pBitsDxgiW = outW;
+                  pBitsDxgiH = outH;
+                }
+                sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4, curChanged);
+              } else {
+                pBitsValidForDxgi = false;
+                sendEncodedFrame(dxgiBuf.data(), outW, outH, outW * 4, curChanged);
+              }
+              updateLastCursor(snap);
             }
             sentViaDxgi = true;
           } else if (dSt == WinDxgiDuplicator::Status::Failed) {
+            pBitsValidForDxgi = false;
             if (++dxgiFailStreak >= 5) dxgiDisabled = true;
           }
         }
 
         if (!sentViaDxgi) {
+        pBitsValidForDxgi = false;
         HDC desktopDc = GetDC(nullptr);
         if (desktopDc && ensureDib(outW, outH)) {
           BOOL bltOk = FALSE;
@@ -2909,43 +3324,14 @@ class WinMediaSessionManager {
             continue;
           }
           bltFailStreak = 0;
-          if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0) {
-            CURSORINFO ci{};
-            ci.cbSize = sizeof(ci);
-            if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor != nullptr) {
-              if (ci.ptScreenPos.x >= srcLeft && ci.ptScreenPos.x < srcLeft + srcW &&
-                  ci.ptScreenPos.y >= srcTop && ci.ptScreenPos.y < srcTop + srcH) {
-                int xHot = 0;
-                int yHot = 0;
-                ICONINFO ii{};
-                if (GetIconInfo(ci.hCursor, &ii)) {
-                  xHot = static_cast<int>(ii.xHotspot);
-                  yHot = static_cast<int>(ii.yHotspot);
-                  if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                  if (ii.hbmColor) DeleteObject(ii.hbmColor);
-                }
-                int curScrX = ci.ptScreenPos.x - xHot;
-                int curScrY = ci.ptScreenPos.y - yHot;
-                int drawX = static_cast<int>(std::llround(
-                    (static_cast<double>(curScrX - srcLeft) * static_cast<double>(outW)) /
-                    static_cast<double>(std::max(1, srcW))));
-                int drawY = static_cast<int>(std::llround(
-                    (static_cast<double>(curScrY - srcTop) * static_cast<double>(outH)) /
-                    static_cast<double>(std::max(1, srcH))));
-                int sysCw = std::max(16, GetSystemMetrics(SM_CXCURSOR));
-                int sysCh = std::max(16, GetSystemMetrics(SM_CYCURSOR));
-                int drawW = std::max(12, static_cast<int>(std::llround(
-                    (static_cast<double>(sysCw) * static_cast<double>(outW)) /
-                    static_cast<double>(std::max(1, srcW)))));
-                int drawH = std::max(12, static_cast<int>(std::llround(
-                    (static_cast<double>(sysCh) * static_cast<double>(outH)) /
-                    static_cast<double>(std::max(1, srcH)))));
-                DrawIconEx(memDc, drawX, drawY, ci.hCursor, drawW, drawH, 0, nullptr, DI_NORMAL);
-              }
-            }
+          CursorSnap snap = sampleInteractiveCursor(false);
+          bool curChanged = isCursorChanged(snap);
+          if (snap.visible) {
+            drawGdiCursorToMemDc(snap);
           }
           GdiFlush();
-          sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4);
+          sendEncodedFrame(static_cast<const uint8_t*>(pBits), outW, outH, outW * 4, curChanged);
+          updateLastCursor(snap);
         }
         if (desktopDc) ReleaseDC(nullptr, desktopDc);
         } // end if (!sentViaDxgi)
@@ -3040,7 +3426,24 @@ class WinMediaSessionManager {
           RECT bgRc{ 0, 0, canvasW, canvasH };
           if (ghostBgBrush) FillRect(targetDc, &bgRc, ghostBgBrush);
 
-          // Composite windows back-to-front using reusable scratch DC/bitmap & cached brush
+          // Prune cached surfaces for closed windows
+          for (auto it = ghostWinCache.begin(); it != ghostWinCache.end(); ) {
+            bool alive = false;
+            for (HWND hw : gctxHwnds) {
+              if (hw == it->first) { alive = true; break; }
+            }
+            if (!alive) {
+              releaseGhostSurface(it->second);
+              it = ghostWinCache.erase(it);
+            } else {
+              ++it;
+            }
+          }
+
+          // Composite windows back-to-front using per-window cached surfaces so background
+          // windows don't trigger O(N) PrintWindow calls every frame (keeps 60 FPS locked & prevents shimmer).
+          bool didBgRefreshThisFrame = false;
+          size_t bgStartIdx = gctxHwnds.empty() ? 0 : (bgRefreshCursor % gctxHwnds.size());
           for (int idx = static_cast<int>(gctxHwnds.size()) - 1; idx >= 0; --idx) {
             HWND hw = gctxHwnds[idx];
             RECT wrc{};
@@ -3048,20 +3451,59 @@ class WinMediaSessionManager {
             int ww = wrc.right - wrc.left;
             int wh = wrc.bottom - wrc.top;
             if (ww <= 0 || wh <= 0 || ww > 4096 || wh > 4096) continue;
-            if (!ensureGhostScratch(ww, wh)) continue;
 
-            if (!PrintWindow(hw, ghostWdc, PW_RENDERFULLCONTENT)) {
-              if (!PrintWindow(hw, ghostWdc, 0)) {
+            GhostWinSurface& surf = ensureGhostWinSurface(hw, ww, wh);
+            if (!surf.dc || !surf.bmp) continue;
+
+            wchar_t cls[64]{};
+            GetClassNameW(hw, cls, 63);
+            bool isMenu = (_wcsicmp(cls, L"#32768") == 0);
+            bool isPopup = isMenu || isGhostPopupOrMenuClass(cls);
+            bool isInteractiveTop = (hw == ghostActiveTopHwnd || hw == ghostDragHwnd || isPopup);
+            uint64_t ageMs = (surf.lastCaptureTick > 0 && loopStart >= surf.lastCaptureTick)
+                ? (loopStart - surf.lastCaptureTick)
+                : 999999ULL;
+
+            bool shouldRefresh = false;
+            if (!surf.valid || hadNonMoveInput) {
+              shouldRefresh = true;
+            } else if (isInteractiveTop) {
+              shouldRefresh = ageMs >= (isMenu ? 55ULL : 32ULL);
+            } else if (!didBgRefreshThisFrame && ageMs >= 250ULL) {
+              size_t uIdx = static_cast<size_t>(idx);
+              if (uIdx >= bgStartIdx || gctxHwnds.size() <= 2) {
+                shouldRefresh = true;
+                didBgRefreshThisFrame = true;
+                bgRefreshCursor = uIdx + 1;
+              }
+            }
+
+            if (shouldRefresh) {
+              bool printed = false;
+              if (isMenu) {
+                printed = (PrintWindow(hw, surf.dc, 0) != FALSE);
+                if (!printed) printed = (PrintWindow(hw, surf.dc, PW_RENDERFULLCONTENT) != FALSE);
+              } else {
+                printed = (PrintWindow(hw, surf.dc, PW_RENDERFULLCONTENT) != FALSE);
+                if (!printed) printed = (PrintWindow(hw, surf.dc, 0) != FALSE);
+              }
+              if (!printed) {
                 RECT clearRc{ 0, 0, ww, wh };
-                if (ghostBgBrush) FillRect(ghostWdc, &clearRc, ghostBgBrush);
+                if (ghostBgBrush) FillRect(surf.dc, &clearRc, ghostBgBrush);
                 DWORD_PTR prRes = 0;
                 SendMessageTimeoutW(
-                    hw, WM_PRINT, reinterpret_cast<WPARAM>(ghostWdc),
+                    hw, WM_PRINT, reinterpret_cast<WPARAM>(surf.dc),
                     PRF_CLIENT | PRF_NONCLIENT | PRF_CHILDREN | PRF_ERASEBKGND | PRF_OWNED,
                     SMTO_ABORTIFHUNG, 50, &prRes);
               }
+              surf.lastCaptureTick = loopStart;
+              surf.valid = true;
             }
-            BitBlt(targetDc, wrc.left, wrc.top, ww, wh, ghostWdc, 0, 0, SRCCOPY);
+
+            BitBlt(targetDc, wrc.left, wrc.top, ww, wh, surf.dc, 0, 0, SRCCOPY);
+          }
+          if (!didBgRefreshThisFrame && !gctxHwnds.empty()) {
+            bgRefreshCursor = 0;
           }
 
           if (InterlockedCompareExchange(&showRemoteCursor, 0, 0) != 0 && ghostCursorX >= 0 && ghostCursorY >= 0) {
@@ -3118,6 +3560,11 @@ class WinMediaSessionManager {
       hInputThread = nullptr;
     }
 
+    for (auto& kv : ghostWinCache) {
+      releaseGhostSurface(kv.second);
+    }
+    ghostWinCache.clear();
+
     if (ghostBgBrush) DeleteObject(ghostBgBrush);
 
     if (hPrevDesk) CloseDesktop(hPrevDesk);
@@ -3127,12 +3574,6 @@ class WinMediaSessionManager {
     }
     if (ghostStageBmp) DeleteObject(ghostStageBmp);
     if (ghostStageDc) DeleteDC(ghostStageDc);
-    if (ghostWdc && ghostOldBmp) {
-      SelectObject(ghostWdc, ghostOldBmp);
-      ghostOldBmp = nullptr;
-    }
-    if (ghostWbmp) DeleteObject(ghostWbmp);
-    if (ghostWdc) DeleteDC(ghostWdc);
     if (memDc && oldDibBmp) {
       SelectObject(memDc, oldDibBmp);
       oldDibBmp = nullptr;

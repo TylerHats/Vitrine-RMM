@@ -9,6 +9,7 @@ import crypto from 'crypto';
 import { normalizeSpkiSha256Pin } from '../../utils/tlsPin.js';
 import { db } from '../../db/index.js';
 import { agentSocketHub } from '../../services/agent/socketHub.js';
+import { initiateDeviceOffboardAsync } from '../../services/offboarding/index.js';
 import { codeSigningService } from '../../services/signing/index.js';
 import { invalidateOtaShaCache } from '../../services/agent/checkinProcessor.js';
 import { resolveCacheBustedBrandingUrl } from '../../services/policy/index.js';
@@ -2019,7 +2020,13 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
 
     const tenants = rawTenants.filter((t) => canUserAccessTenant(user, t.id));
 
-    const allSites = db.prepare('SELECT * FROM sites ORDER BY name ASC').all() as any[];
+    const allSites = db
+      .prepare(`
+        SELECT s.*, (SELECT COUNT(*) FROM devices d WHERE d.site_id = s.id AND COALESCE(d.lifecycle_state, 'active') = 'active') as device_count
+        FROM sites s
+        ORDER BY s.name ASC
+      `)
+      .all() as any[];
     const sitesByTenant = new Map<string, any[]>();
     for (const s of allSites) {
       const list = sitesByTenant.get(s.tenant_id) || [];
@@ -2113,5 +2120,93 @@ export function registerSettingsAndUsersRoutes(server: FastifyInstance): void {
       VALUES (?, ?, ?, ?)
     `).run(id, tenantId, body.name.trim(), body.subnet || '192.168.1.0/24');
     return { success: true, id };
+  });
+
+  server.put('/api/sites/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM sites WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'Site not found.' });
+    }
+    if (!canUserAccessTenant(request.auth?.user, existing.tenant_id)) {
+      return reply.status(403).send({ success: false, error: 'Forbidden' });
+    }
+    const body = (request.body || {}) as { name?: string; subnet?: string };
+    const nextName = body.name !== undefined ? String(body.name).trim() : String(existing.name || '').trim();
+    if (!nextName) {
+      return reply.status(400).send({ success: false, error: 'Site name cannot be empty.' });
+    }
+    const nextSubnet = body.subnet !== undefined ? String(body.subnet).trim() : String(existing.subnet || '').trim();
+    db.prepare('UPDATE sites SET name = ?, subnet = ? WHERE id = ?').run(nextName, nextSubnet, id);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Site Updated', ?)
+    `).run(
+      `aud-site-${crypto.randomUUID().slice(0, 8)}`,
+      getActorUsername(request),
+      `Updated site '${nextName}' (${id}, subnet=${nextSubnet || 'none'}).`
+    );
+    const updated = db
+      .prepare(`
+        SELECT s.*, (SELECT COUNT(*) FROM devices d WHERE d.site_id = s.id AND COALESCE(d.lifecycle_state, 'active') = 'active') as device_count
+        FROM sites s WHERE s.id = ?
+      `)
+      .get(id);
+    return { success: true, site: updated };
+  });
+
+  server.delete('/api/sites/:id', async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const existing = db.prepare('SELECT * FROM sites WHERE id = ?').get(id) as any;
+    if (!existing) {
+      return reply.status(404).send({ success: false, error: 'Site not found.' });
+    }
+    if (!canUserAccessTenant(request.auth?.user, existing.tenant_id)) {
+      return reply.status(403).send({ success: false, error: 'Forbidden' });
+    }
+    const query = (request.query || {}) as { mode?: string };
+    const body = (request.body || {}) as { mode?: string };
+    const mode: 'orphan' | 'offboard' =
+      (body.mode || query.mode) === 'offboard' ? 'offboard' : 'orphan';
+
+    const siteDevices = db
+      .prepare("SELECT id, hostname FROM devices WHERE site_id = ? AND COALESCE(lifecycle_state, 'active') = 'active'")
+      .all(id) as Array<{ id: string; hostname: string }>;
+
+    if (siteDevices.length > 0 && mode === 'offboard') {
+      if (!requireStepUpMfaIfEnforced(request, reply, null)) {
+        return reply;
+      }
+      const actor = getActorUsername(request);
+      for (const dev of siteDevices) {
+        try {
+          await initiateDeviceOffboardAsync(dev.id, {
+            triggerSource: 'explicit_device',
+            reason: `Site '${existing.name}' removed with agent offboarding`,
+            actorUsername: actor
+          });
+        } catch {
+          // Continue offboarding remaining devices in site
+        }
+      }
+    }
+
+    db.prepare('UPDATE devices SET site_id = NULL WHERE site_id = ?').run(id);
+    db.prepare("UPDATE policies SET is_active = 0 WHERE tier = 'site' AND target_id = ?").run(id);
+    db.prepare('DELETE FROM sites WHERE id = ?').run(id);
+    db.prepare(`
+      INSERT INTO audit_logs (id, username, device_id, action, details)
+      VALUES (?, ?, NULL, 'Site Removed', ?)
+    `).run(
+      `aud-site-${crypto.randomUUID().slice(0, 8)}`,
+      getActorUsername(request),
+      `Removed site '${existing.name}' (${id}, mode=${mode}, affectedDevices=${siteDevices.length}).`
+    );
+
+    return {
+      success: true,
+      mode,
+      affectedDevices: siteDevices.length
+    };
   });
 }

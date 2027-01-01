@@ -15,6 +15,7 @@ import {
   RefreshCw
 } from 'lucide-react';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { FloatingToastStack } from '../components/FloatingToastStack.js';
 import { usePersistedTab } from '../utils/uiPersistence.js';
 
 const PATCH_TABS = ['patches', 'catalog', 'blacklist', 'oem'] as const;
@@ -71,6 +72,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   const isSuper = isSuperAdmin(currentUser);
   const [activeTab, setActiveTab] = usePersistedTab('patching', PATCH_TABS, 'patches');
   const [autoPatching, setAutoPatching] = useState(false);
+  const [scanningPatches, setScanningPatches] = useState(false);
   const [selectedOemDeviceId, setSelectedOemDeviceId] = useState('');
   const [oemAutoInstallTool, setOemAutoInstallTool] = useState(false);
   const [oemIncludeBios, setOemIncludeBios] = useState(false);
@@ -131,23 +133,42 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
 
   const isClientAdmin = currentUser?.role === 'client_admin';
   const loadAll = useCallback(() => {
-    fetchPatches().then(setPatches).catch(() => {});
+    fetchPatches(selectedTenantId).then(setPatches).catch(() => {});
     if (!isClientAdmin) {
       fetchSoftwarePackages().then(setPackages).catch(() => {});
-      fetchSoftwareDeployments().then(setDeployments).catch(() => {});
-      fetchPatchBlacklist().then(setBlacklist).catch(() => {});
+      fetchSoftwareDeployments().then((deps) => {
+        if (selectedTenantId && selectedTenantId !== 'all') {
+          setDeployments(deps.filter((dep) => !('tenant_id' in dep) || (dep as { tenant_id?: string }).tenant_id === selectedTenantId));
+        } else {
+          setDeployments(deps);
+        }
+      }).catch(() => {});
+      fetchPatchBlacklist().then((bl) => {
+        if (selectedTenantId && selectedTenantId !== 'all') {
+          setBlacklist(bl.filter((b) => !b.tenant_id || b.tenant_id === selectedTenantId));
+        } else {
+          setBlacklist(bl);
+        }
+      }).catch(() => {});
     }
-    fetchDevices().then((d) => {
-      setDevices(d);
-      setSelectedDeployDevices((prev) => (prev.length > 0 ? prev : d.slice(0, 1).map((x) => x.id)));
+    fetchDevices().then((allDevs) => {
+      const scoped =
+        selectedTenantId && selectedTenantId !== 'all'
+          ? allDevs.filter((x) => x.tenant_id === selectedTenantId)
+          : allDevs;
+      setDevices(scoped);
+      setSelectedDeployDevices((prev) => {
+        const valid = prev.filter((id) => scoped.some((x) => x.id === id));
+        return valid.length > 0 ? valid : scoped.slice(0, 1).map((x) => x.id);
+      });
       setSelectedOemDeviceId((prev) => {
-        if (prev) return prev;
-        const firstWinOrLinux = d.find((x) => x.os_type === 'windows' || x.os_type === 'linux') || d[0];
+        if (prev && scoped.some((x) => x.id === prev)) return prev;
+        const firstWinOrLinux = scoped.find((x) => x.os_type === 'windows' || x.os_type === 'linux') || scoped[0];
         return firstWinOrLinux ? firstWinOrLinux.id : '';
       });
     }).catch(() => {});
     fetchTenants().then(setTenants).catch(() => {});
-  }, [isClientAdmin]);
+  }, [isClientAdmin, selectedTenantId]);
 
   useEffect(() => {
     loadAll();
@@ -205,16 +226,25 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
   };
 
   const handleFleetScan = async () => {
+    if (scanningPatches) return;
+    setScanningPatches(true);
     try {
-      const res = await scanPatches();
+      const res = await scanPatches(undefined, selectedTenantId);
       if (res.success === false) {
         showNotification(`⚠ Error running patch scan: ${res.error || 'Request rejected'}`);
         return;
       }
       loadAll();
-      showNotification(`Triggered fleet patch scan across all active endpoints (${res.patches?.length || 0} updates indexed).`);
+      const online = res.dispatchedProbes ?? 0;
+      const queued = res.queuedOffline ?? 0;
+      const found = res.discoveredCount ?? 0;
+      showNotification(
+        `Scanned ${online} online endpoint(s)${queued > 0 ? `, queued ${queued} offline` : ''} — ${found} new update(s) indexed.`
+      );
     } catch (err: unknown) {
       showNotification(`⚠ Error running patch scan: ${err instanceof Error ? err.message : 'Request failed'}`);
+    } finally {
+      setScanningPatches(false);
     }
   };
 
@@ -429,7 +459,7 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
                 onClick={async () => {
                   setAutoPatching(true);
                   try {
-                    const res = await triggerThirdPartyAutoPatch();
+                    const res = await triggerThirdPartyAutoPatch(undefined, selectedTenantId);
                     showNotification(
                       res.success !== false
                         ? `Dispatched 3rd-party updates to ${res.processed} online endpoint(s) (${res.blacklistedExcluded} blocklist entry/entries respected).`
@@ -444,8 +474,8 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
               >
                 <Sparkles size={15} color="var(--primary)" /> {autoPatching ? 'Patching...' : 'Auto-Patch 3rd-Party'}
               </button>
-              <button className="btn-glass btn-primary" onClick={handleFleetScan}>
-                <Play size={15} /> Trigger Fleet Scan
+              <button className="btn-glass btn-primary" disabled={scanningPatches} onClick={handleFleetScan}>
+                {scanningPatches ? <RefreshCw size={15} className="spin" /> : <Play size={15} />} {scanningPatches ? 'Scanning...' : 'Trigger Fleet Scan'}
               </button>
             </>
           )}
@@ -457,23 +487,25 @@ export const PatchManagementView: React.FC<PatchManagementViewProps> = ({
         </div>
       </div>
 
-      {actionMessage && (() => {
-        const isPatchErr = actionMessage.startsWith('⚠') || /^error/i.test(actionMessage);
-        return (
-          <div
-            style={{
-              background: isPatchErr ? 'rgba(239, 68, 68, 0.14)' : 'rgba(56, 189, 248, 0.12)',
-              border: `1px solid ${isPatchErr ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)'}`,
-              padding: '0.75rem 1.25rem',
-              borderRadius: '8px',
-              color: isPatchErr ? 'var(--accent-danger)' : 'var(--primary)',
-              fontSize: '0.85rem'
-            }}
-          >
-            {actionMessage}
-          </div>
-        );
-      })()}
+      <FloatingToastStack
+        items={
+          actionMessage
+            ? [
+                {
+                  id: 'patch-mgmt-toast',
+                  message: actionMessage,
+                  tone:
+                    actionMessage.startsWith('⚠') || /^error/i.test(actionMessage)
+                      ? 'error'
+                      : actionMessage.startsWith('⏳')
+                        ? 'warning'
+                        : 'info',
+                  onDismiss: () => setActionMessage(null)
+                }
+              ]
+            : []
+        }
+      />
 
       {activeTab === 'patches' && (
         <>

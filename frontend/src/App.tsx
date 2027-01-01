@@ -5,6 +5,7 @@ import { TopNavbar } from './components/TopNavbar.js';
 import { LoginView } from './components/LoginView.js';
 import { FleetDashboard } from './views/FleetDashboard.js';
 import { MfaChallengeModal } from './components/MfaChallengeModal.js';
+import { MaintenanceOverlay } from './components/MaintenanceOverlay.js';
 import { ErrorBoundary } from './components/ErrorBoundary.js';
 import { isSuperAdmin as checkIsSuperAdmin, canMutateFleet } from './utils/permissions.js';
 import { sanitizeSafeUrl } from './utils/urlSafety.js';
@@ -107,6 +108,7 @@ const GuestAccessModal = lazy(() =>
 import {
   fetchAuthStatus,
   fetchPublicPortalConfig,
+  fetchSystemUpdateProgress,
   logoutSession,
   fetchDevices,
   fetchDevice,
@@ -115,7 +117,8 @@ import {
   fetchUpdaterStatus,
   fetchQuickSupportSessions,
   createQuickSupportSession,
-  elevateRemoteAgent
+  elevateRemoteAgent,
+  type SystemUpdateProgress
 } from './services/api.js';
 import {
   Device,
@@ -407,6 +410,31 @@ function MainConsoleApp() {
     }
   });
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const [maintenanceProgress, setMaintenanceProgress] = useState<SystemUpdateProgress | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    const onMaint = (ev: Event) => {
+      const detail = (ev as CustomEvent<SystemUpdateProgress>).detail;
+      if (active && detail && detail.active) {
+        setMaintenanceProgress(detail);
+      }
+    };
+    window.addEventListener('vitrine:maintenance', onMaint);
+    void fetchSystemUpdateProgress()
+      .then((prog) => {
+        if (active && prog?.active) {
+          setMaintenanceProgress(prog);
+        }
+      })
+      .catch(() => {
+        // Ignore startup maintenance probe errors
+      });
+    return () => {
+      active = false;
+      window.removeEventListener('vitrine:maintenance', onMaint);
+    };
+  }, []);
 
   const toggleForceDesktopView = (force?: boolean) => {
     setForceDesktopView((prev) => {
@@ -1359,7 +1387,6 @@ function MainConsoleApp() {
         onToggleTheme={toggleTheme}
         brandName={settings?.brand_name || publicConfig?.brand_name || 'Vitrine RMM'}
         brandLogoUrl={settings?.brand_logo_url || publicConfig?.brand_logo_url}
-        onOpenOnboarding={() => setOnboardingOpen(true)}
         onOpenQbr={() => setQbrOpen(true)}
         isMobileOpen={isMobileSidebarOpen}
         onCloseMobile={() => setIsMobileSidebarOpen(false)}
@@ -1461,7 +1488,6 @@ function MainConsoleApp() {
               onSelectDevice={handleDeviceSelect}
               onNavigateDevices={handleNavigateToDevices}
               onOpenInstaller={() => setInstallerModalOpen(true)}
-              onOpenOnboarding={() => setOnboardingOpen(true)}
               currentUser={currentUser}
             />
           )}
@@ -1491,7 +1517,6 @@ function MainConsoleApp() {
                   onOpenQuarantine={(device) => setQuarantineModal({ open: true, device })}
                   onSelectDevice={handleDeviceSelect}
                   onOpenInstaller={() => setInstallerModalOpen(true)}
-                  onOpenOnboarding={() => setOnboardingOpen(true)}
                   onRefreshFleet={loadData}
                   currentUser={currentUser}
                 />
@@ -1605,7 +1630,6 @@ function MainConsoleApp() {
                 <SettingsView
                   settings={settings || ({} as Settings)}
                   onUpdated={handleSettingsUpdated}
-                  onOpenWizard={() => setOnboardingOpen(true)}
                   tenants={tenants}
                   activeSection={settingsSection}
                   onSelectSection={setSettingsSection}
@@ -2033,6 +2057,13 @@ function MainConsoleApp() {
         >
           <Smartphone size={14} /> Mobile View
         </button>
+      )}
+
+      {maintenanceProgress?.active && (
+        <MaintenanceOverlay
+          initialProgress={maintenanceProgress}
+          onDismiss={() => setMaintenanceProgress(null)}
+        />
       )}
     </div>
   );

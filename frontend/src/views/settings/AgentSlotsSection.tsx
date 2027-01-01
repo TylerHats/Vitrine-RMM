@@ -22,12 +22,14 @@ import type {
   AgentUpdatePreflight
 } from '../../types/index.js';
 import {
+  fetchAgentSlotProgress,
   fetchAgentSlotsStatus,
   pushAgentUpdates,
   rollbackAgentSlot,
   setAgentSlotChannel,
   updateAgentSlot,
-  uploadAgentSlotBundle
+  uploadAgentSlotBundle,
+  type AgentSlotProgress
 } from '../../services/api.js';
 import { AgentCompatibilityWarningModal } from './AgentCompatibilityWarningModal.js';
 import { getErrorMessage, isErrorMessage } from './helpers.js';
@@ -100,7 +102,31 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [busyFamily, setBusyFamily] = useState<AgentFamily | null>(null);
+  const [slotProgressMap, setSlotProgressMap] = useState<Partial<Record<AgentFamily, AgentSlotProgress>>>({});
   const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!busyFamily) return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const res = await fetchAgentSlotProgress();
+        if (active && res?.slots) {
+          setSlotProgressMap(res.slots);
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    };
+    void poll();
+    const timer = window.setInterval(() => {
+      void poll();
+    }, 600);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [busyFamily]);
 
   // Compatibility Risk Warning Modal state
   const [warningModal, setWarningModal] = useState<{
@@ -597,6 +623,53 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                           <div style={{ fontWeight: 700 }}>{slot.alignment.headline}</div>
                           <div style={{ opacity: 0.9 }}>{slot.alignment.detail}</div>
                         </div>
+                      </div>
+                    );
+                  })()}
+
+                  {/* Live Download / Compile / Upload Progress Bar */}
+                  {isBusy && (() => {
+                    const prog = slotProgressMap[slot.family];
+                    const pct = prog?.active ? Math.max(4, Math.min(100, prog.percent)) : 8;
+                    const dlMb = prog && prog.downloadedBytes > 0 ? (prog.downloadedBytes / (1024 * 1024)).toFixed(1) : null;
+                    const totMb = prog && prog.totalBytes && prog.totalBytes > 0 ? (prog.totalBytes / (1024 * 1024)).toFixed(1) : null;
+                    return (
+                      <div
+                        style={{
+                          padding: '0.5rem 0.65rem',
+                          borderRadius: '6px',
+                          background: 'rgba(56, 189, 248, 0.08)',
+                          border: '1px solid rgba(56, 189, 248, 0.28)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: '0.35rem',
+                          fontSize: '0.71rem'
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.4rem' }}>
+                          <span style={{ color: 'var(--text-main)', fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                            {prog?.label || `Processing ${slot.label}...`}
+                          </span>
+                          <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 700, color: 'var(--primary)', flexShrink: 0 }}>
+                            {pct}%
+                          </span>
+                        </div>
+                        <div style={{ width: '100%', height: '6px', borderRadius: '999px', background: 'rgba(148, 163, 184, 0.2)', overflow: 'hidden' }}>
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: '999px',
+                              background: 'var(--primary)',
+                              transition: 'width 0.25s ease'
+                            }}
+                          />
+                        </div>
+                        {dlMb && (
+                          <div style={{ fontSize: '0.67rem', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
+                            {totMb ? `${dlMb} MB / ${totMb} MB` : `${dlMb} MB downloaded`}
+                          </div>
+                        )}
                       </div>
                     );
                   })()}

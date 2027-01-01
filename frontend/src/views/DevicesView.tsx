@@ -330,7 +330,6 @@ interface DevicesViewProps {
   onOpenQuarantine: (device: Device) => void;
   onSelectDevice: (device: Device) => void;
   onOpenInstaller?: () => void;
-  onOpenOnboarding?: () => void;
   onRefreshFleet?: () => void;
   currentUser?: AuthUser | null;
 }
@@ -349,7 +348,6 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
   onOpenQuarantine,
   onSelectDevice,
   onOpenInstaller,
-  onOpenOnboarding,
   onRefreshFleet,
   currentUser
 }) => {
@@ -2004,17 +2002,12 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
                       <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.85rem' }}>
                         <div style={{ fontWeight: 700, fontSize: '1rem' }}>No Endpoints Enrolled Yet</div>
                         <div style={{ fontSize: '0.82rem', color: 'var(--text-muted)', maxWidth: '520px' }}>
-                          Deploy your first endpoint agent or launch the Setup Wizard to get started.
+                          Deploy your first endpoint agent or use Agent Migrations to get started.
                         </div>
                         <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
                           {onOpenInstaller && canMutate && (
                             <button className="btn-glass btn-primary" onClick={onOpenInstaller}>
                               <Download size={14} /> Deploy Agent
-                            </button>
-                          )}
-                          {onOpenOnboarding && isSuperAdmin(currentUser) && (
-                            <button className="btn-glass" onClick={onOpenOnboarding}>
-                              Launch Setup Wizard
                             </button>
                           )}
                         </div>

@@ -11,13 +11,14 @@ import {
   Trash2,
   Users
 } from 'lucide-react';
-import type { CustomRole, Tenant } from '../../types/index.js';
+import type { CustomRole, Site, Tenant } from '../../types/index.js';
 import {
   createCustomRole,
   createSite,
   createTenant,
   createUser,
   deleteCustomRole,
+  deleteSite,
   deleteUser,
   offboardTenant,
   reactivateTenant,
@@ -25,6 +26,7 @@ import {
   resetUserMfa,
   revokeActiveSession,
   updateCustomRole,
+  updateSite,
   updateSiteRelays,
   updateTenant,
   updateTenantRelays,
@@ -124,6 +126,81 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
   const [newSiteTenantId, setNewSiteTenantId] = useState('');
   const [newSiteName, setNewSiteName] = useState('');
   const [newSiteSubnet, setNewSiteSubnet] = useState('');
+  const [editingSiteId, setEditingSiteId] = useState<string | null>(null);
+  const [editSiteName, setEditSiteName] = useState('');
+  const [editSiteSubnet, setEditSiteSubnet] = useState('');
+  const [pendingDeleteSite, setPendingDeleteSite] = useState<Site | null>(null);
+  const [deletingSite, setDeletingSite] = useState(false);
+
+  const handleSaveEditSite = async (siteId: string) => {
+    if (!editSiteName.trim()) {
+      setClientActionNotice('Error: Site name cannot be empty.');
+      return;
+    }
+    setClientActionNotice(null);
+    try {
+      const res = await updateSite(siteId, {
+        name: editSiteName.trim(),
+        subnet: editSiteSubnet.trim()
+      });
+      if (res.success) {
+        setEditingSiteId(null);
+        setClientActionNotice(`✓ Updated site "${editSiteName.trim()}" (${editSiteSubnet.trim() || 'no subnet'}).`);
+        await refreshResources(['tenants', 'relays']);
+      } else {
+        setClientActionNotice(`Error updating site: ${res.error || 'Unknown error'}`);
+      }
+    } catch (err: unknown) {
+      setClientActionNotice(`Error updating site: ${getErrorMessage(err)}`);
+    }
+  };
+
+  const executeDeleteSite = async (site: Site, mode: 'orphan' | 'offboard') => {
+    setDeletingSite(true);
+    setClientActionNotice(null);
+    try {
+      const res = await deleteSite(site.id, mode);
+      if (res.mfaRequired) {
+        setPendingDeleteSite(null);
+        requestMfaRetry({
+          title: `Step-Up MFA: Remove Site "${site.name}" & Offboard Agents`,
+          secretType: 'tenant_offboard',
+          onVerified: () => void executeDeleteSite(site, mode)
+        });
+        return;
+      }
+      if (res.success) {
+        setPendingDeleteSite(null);
+        setClientActionNotice(
+          mode === 'offboard'
+            ? `✓ Removed site "${site.name}" and initiated offboarding for ${res.affectedDevices ?? 0} endpoint(s).`
+            : `✓ Removed site "${site.name}" (${res.affectedDevices ?? 0} endpoint(s) moved to client root).`
+        );
+        await refreshResources(['tenants', 'relays']);
+      } else {
+        setClientActionNotice(`Error removing site: ${res.error || 'Unknown error'}`);
+      }
+    } catch (err: unknown) {
+      setClientActionNotice(`Error removing site: ${getErrorMessage(err)}`);
+    } finally {
+      setDeletingSite(false);
+    }
+  };
+
+  const handleRequestDeleteSite = (site: Site) => {
+    const devCount = Number(site.device_count ?? 0);
+    if (devCount <= 0) {
+      requestConfirm({
+        title: `Remove Site "${site.name}"`,
+        description: `Remove empty site "${site.name}" (${site.subnet || 'no subnet'})? No devices are currently assigned to this site.`,
+        confirmLabel: 'Remove Site',
+        variant: 'danger',
+        onConfirm: () => executeDeleteSite(site, 'orphan')
+      });
+      return;
+    }
+    setPendingDeleteSite(site);
+  };
   const [clientActionNotice, setClientActionNotice] = useState<string | null>(null);
 
   const [editingTenantId, setEditingTenantId] = useState<string | null>(null);
@@ -1128,6 +1205,10 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
           <div style={{ maxHeight: '320px', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '0.45rem' }}>
             {tenants.map((t) => {
               const isArchived = t.lifecycle_state === 'archived';
+              const isSystemClient =
+                t.id === 't-unassigned' ||
+                t.id === 't-quicksupport' ||
+                Boolean(t.is_system_sandbox);
               const relayTenant = relayConfig?.tenants?.find((rt) => rt.id === t.id);
               const tenantSites = relayConfig?.sites?.filter((rs) => rs.tenantId === t.id) || [];
               const tenantCandidates = (relayConfig?.candidates || []).filter((c) => c.tenantId === t.id);
@@ -1145,10 +1226,16 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600, gap: '0.5rem', flexWrap: 'wrap' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', flexWrap: 'wrap' }}>
                       <span>{t.name}</span>
-                      <span className={`status-pill ${isArchived ? 'status-reboot' : 'status-online'}`} style={{ fontSize: '0.64rem' }}>
-                        {isArchived ? 'Archived Vault (Last State Preserved)' : 'Active'}
-                      </span>
-                      {relayTenant?.resolved?.relayDeviceId && (
+                      {isSystemClient ? (
+                        <span className="status-pill" style={{ fontSize: '0.64rem', background: 'rgba(148, 163, 184, 0.16)', color: 'var(--text-muted)' }}>
+                          Built-In Pool
+                        </span>
+                      ) : (
+                        <span className={`status-pill ${isArchived ? 'status-reboot' : 'status-online'}`} style={{ fontSize: '0.64rem' }}>
+                          {isArchived ? 'Archived Vault (Last State Preserved)' : 'Active'}
+                        </span>
+                      )}
+                      {!isSystemClient && relayTenant?.resolved?.relayDeviceId && (
                         <span
                           className="status-pill"
                           style={{
@@ -1163,64 +1250,147 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
                     </div>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
                       <span style={{ color: 'var(--primary)', fontSize: '0.74rem' }}>{t.device_count} devices</span>
-                      <button
-                        type="button"
-                        className="btn-glass"
-                        style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(56, 189, 248, 0.4)', color: 'var(--primary)' }}
-                        onClick={() => setEditingRelayTenantId(editingRelayTenantId === t.id ? null : t.id)}
-                        title="Configure Primary & Fallback Network Relay Agents for this Client and Sites"
-                      >
-                        Relays
-                      </button>
-                      {!isArchived ? (
-                        <button
-                          type="button"
-                          className="btn-glass"
-                          style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--accent-warning)' }}
-                          title="Offboard client while keeping its entire last-known state (BitLocker keys, LAPS history, notes) in the Data Archive"
-                          onClick={() => handleOffboardClient(t, 'archive_preserve')}
-                        >
-                          <Archive size={11} /> Offboard to Archive
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          className="btn-glass"
-                          style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(16, 185, 129, 0.45)', color: 'var(--accent-success)' }}
-                          title="Reactivate archived client organization"
-                          onClick={() => handleReactivateClient(t)}
-                        >
-                          Reactivate
-                        </button>
+                      {!isSystemClient && (
+                        <>
+                          <button
+                            type="button"
+                            className="btn-glass"
+                            style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(56, 189, 248, 0.4)', color: 'var(--primary)' }}
+                            onClick={() => setEditingRelayTenantId(editingRelayTenantId === t.id ? null : t.id)}
+                            title="Configure Primary & Fallback Network Relay Agents for this Client and Sites"
+                          >
+                            Relays
+                          </button>
+                          {!isArchived ? (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(245, 158, 11, 0.45)', color: 'var(--accent-warning)' }}
+                              title="Offboard client while keeping its entire last-known state (BitLocker keys, LAPS history, notes) in the Data Archive"
+                              onClick={() => handleOffboardClient(t, 'archive_preserve')}
+                            >
+                              <Archive size={11} /> Offboard to Archive
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="btn-glass"
+                              style={{ padding: '0.2rem 0.5rem', fontSize: '0.68rem', borderColor: 'rgba(16, 185, 129, 0.45)', color: 'var(--accent-success)' }}
+                              title="Reactivate archived client organization"
+                              onClick={() => handleReactivateClient(t)}
+                            >
+                              Reactivate
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn-glass btn-icon"
+                            title="Edit Client Organization"
+                            onClick={() => {
+                              if (editingTenantId === t.id) {
+                                setEditingTenantId(null);
+                              } else {
+                                setEditingTenantId(t.id);
+                                setEditTenantName(t.name || '');
+                                setEditTenantEmail(t.contact_email || '');
+                              }
+                            }}
+                          >
+                            <Edit3 size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-glass btn-icon"
+                            title="Permanently delete client and schedule automatic uninstallation for any offline agents that reconnect"
+                            onClick={() => handleOffboardClient(t, 'permanent_delete')}
+                          >
+                            <Trash2 size={12} color="var(--accent-danger)" />
+                          </button>
+                        </>
                       )}
-                      <button
-                        type="button"
-                        className="btn-glass btn-icon"
-                        title="Edit Client Organization"
-                        onClick={() => {
-                          if (editingTenantId === t.id) {
-                            setEditingTenantId(null);
-                          } else {
-                            setEditingTenantId(t.id);
-                            setEditTenantName(t.name || '');
-                            setEditTenantEmail(t.contact_email || '');
-                          }
-                        }}
-                      >
-                        <Edit3 size={12} />
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-glass btn-icon"
-                        title="Permanently delete client and schedule automatic uninstallation for any offline agents that reconnect"
-                        onClick={() => handleOffboardClient(t, 'permanent_delete')}
-                      >
-                        <Trash2 size={12} color="var(--accent-danger)" />
-                      </button>
                     </div>
                   </div>
-                  <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)', marginTop: '0.2rem' }}>
-                    {t.contact_email ? `${t.contact_email} • ` : ''}Sites: {(t.sites || []).map((s) => `${s.name} (${s.subnet})`).join(' • ') || 'None'}
+                  <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)', marginTop: '0.25rem', display: 'flex', flexDirection: 'column', gap: '0.3rem' }}>
+                    {t.contact_email && <div>{t.contact_email}</div>}
+                    {(t.sites || []).length > 0 ? (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '0.35rem', alignItems: 'center' }}>
+                        <span>Sites:</span>
+                        {(t.sites || []).map((s) => (
+                          editingSiteId === s.id ? (
+                            <div key={s.id} style={{ display: 'inline-flex', alignItems: 'center', gap: '0.3rem', flexWrap: 'wrap', padding: '0.2rem 0.35rem', borderRadius: '6px', background: 'rgba(56, 189, 248, 0.08)', border: '1px solid rgba(56, 189, 248, 0.3)' }}>
+                              <input
+                                type="text"
+                                className="glass-input"
+                                value={editSiteName}
+                                onChange={(e) => setEditSiteName(e.target.value)}
+                                placeholder="Site name"
+                                style={{ width: '120px', padding: '0.16rem 0.4rem', fontSize: '0.7rem' }}
+                              />
+                              <input
+                                type="text"
+                                className="glass-input"
+                                value={editSiteSubnet}
+                                onChange={(e) => setEditSiteSubnet(e.target.value)}
+                                placeholder="Subnet CIDR"
+                                style={{ width: '125px', padding: '0.16rem 0.4rem', fontSize: '0.7rem' }}
+                              />
+                              <button type="button" className="btn-glass btn-primary" style={{ padding: '0.14rem 0.45rem', fontSize: '0.68rem' }} onClick={() => void handleSaveEditSite(s.id)}>
+                                Save
+                              </button>
+                              <button type="button" className="btn-glass" style={{ padding: '0.14rem 0.4rem', fontSize: '0.68rem' }} onClick={() => setEditingSiteId(null)}>
+                                Cancel
+                              </button>
+                            </div>
+                          ) : (
+                            <span
+                              key={s.id}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                gap: '0.3rem',
+                                padding: '0.14rem 0.45rem',
+                                borderRadius: '999px',
+                                background: 'rgba(148, 163, 184, 0.1)',
+                                border: '1px solid var(--glass-border)',
+                                color: 'var(--text-main)',
+                                fontSize: '0.69rem'
+                              }}
+                            >
+                              <span>{s.name} ({s.subnet || 'No subnet'})</span>
+                              {typeof s.device_count === 'number' && s.device_count > 0 && (
+                                <span style={{ color: 'var(--primary)', fontSize: '0.65rem' }}>{s.device_count}</span>
+                              )}
+                              {!isSystemClient && (
+                                <>
+                                  <button
+                                    type="button"
+                                    title="Edit site name & subnet"
+                                    style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                                    onClick={() => {
+                                      setEditingSiteId(s.id);
+                                      setEditSiteName(s.name || '');
+                                      setEditSiteSubnet(s.subnet || '');
+                                    }}
+                                  >
+                                    <Edit3 size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Remove site"
+                                    style={{ background: 'none', border: 'none', color: 'var(--accent-danger)', cursor: 'pointer', padding: 0, display: 'inline-flex' }}
+                                    onClick={() => handleRequestDeleteSite(s)}
+                                  >
+                                    <Trash2 size={10} />
+                                  </button>
+                                </>
+                              )}
+                            </span>
+                          )
+                        ))}
+                      </div>
+                    ) : (
+                      !isSystemClient && <div>Sites: None</div>
+                    )}
                   </div>
                   {editingTenantId === t.id && (
                     <div style={{ marginTop: '0.55rem', display: 'flex', gap: '0.45rem', flexWrap: 'wrap', paddingTop: '0.5rem', borderTop: '1px solid var(--glass-border)' }}>
@@ -1597,6 +1767,70 @@ export const UsersClientsTab: React.FC<UsersClientsTabProps> = ({
           })}
         </div>
       </div>
+
+      {pendingDeleteSite && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          onClick={() => {
+            if (!deletingSite) setPendingDeleteSite(null);
+          }}
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1300,
+            background: 'rgba(2, 6, 23, 0.72)',
+            backdropFilter: 'blur(6px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '1rem'
+          }}
+        >
+          <div
+            className="glass-card"
+            onClick={(e) => e.stopPropagation()}
+            style={{ maxWidth: '460px', width: '100%', padding: '1.35rem', display: 'flex', flexDirection: 'column', gap: '0.9rem' }}
+          >
+            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 700 }}>
+              Remove Site &ldquo;{pendingDeleteSite.name}&rdquo;
+            </h3>
+            <p style={{ margin: 0, fontSize: '0.82rem', color: 'var(--text-muted)', lineHeight: 1.5 }}>
+              This site currently has <strong>{pendingDeleteSite.device_count ?? 0}</strong> active endpoint(s).
+              Choose whether to keep those agents under the client root (with no assigned site) or offboard and uninstall them:
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
+              <button
+                type="button"
+                className="btn-glass btn-primary"
+                disabled={deletingSite}
+                onClick={() => void executeDeleteSite(pendingDeleteSite, 'orphan')}
+                style={{ justifyContent: 'center' }}
+              >
+                Keep Agents (Move to Client Root)
+              </button>
+              <button
+                type="button"
+                className="btn-glass btn-danger"
+                disabled={deletingSite}
+                onClick={() => void executeDeleteSite(pendingDeleteSite, 'offboard')}
+                style={{ justifyContent: 'center' }}
+              >
+                Offboard &amp; Uninstall Site Agents
+              </button>
+              <button
+                type="button"
+                className="btn-glass"
+                disabled={deletingSite}
+                onClick={() => setPendingDeleteSite(null)}
+                style={{ justifyContent: 'center' }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 };

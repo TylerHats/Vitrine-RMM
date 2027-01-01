@@ -499,6 +499,7 @@ function resolveRolePolicyFromDb(deviceRole: string): any | undefined {
     .prepare(
       `SELECT * FROM policies
        WHERE tier = 'role'
+         AND COALESCE(is_active, 1) = 1
          AND COALESCE(target_id, '') != ''
          AND (
            LOWER(?) = LOWER(target_id)
@@ -917,7 +918,7 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
   // 2. Client Tier Override
   if (device.tenant_id) {
     const clientPolicy = db
-      .prepare("SELECT * FROM policies WHERE tier = 'client' AND target_id = ?")
+      .prepare("SELECT * FROM policies WHERE tier = 'client' AND target_id = ? AND COALESCE(is_active, 1) = 1")
       .get(device.tenant_id) as any;
     if (clientPolicy) {
       applyOverrides(effective, clientPolicy, globalRow);
@@ -928,7 +929,7 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
   // 3. Site Tier Override
   if (device.site_id) {
     const sitePolicy = db
-      .prepare("SELECT * FROM policies WHERE tier = 'site' AND target_id = ?")
+      .prepare("SELECT * FROM policies WHERE tier = 'site' AND target_id = ? AND COALESCE(is_active, 1) = 1")
       .get(device.site_id) as any;
     if (sitePolicy) {
       applyOverrides(effective, sitePolicy, globalRow);
@@ -947,7 +948,7 @@ export function resolveEffectiveDevicePolicy(deviceId: string): EffectiveDeviceP
 
   // 5. Device Tier Override (highest precedence)
   const devicePolicy = db
-    .prepare("SELECT * FROM policies WHERE tier = 'device' AND target_id = ?")
+    .prepare("SELECT * FROM policies WHERE tier = 'device' AND target_id = ? AND COALESCE(is_active, 1) = 1")
     .get(deviceId) as any;
   if (devicePolicy) {
     applyOverrides(effective, devicePolicy, globalRow);

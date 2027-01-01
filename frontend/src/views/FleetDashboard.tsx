@@ -18,7 +18,7 @@ import {
 import { Device, Tenant, AuthUser, DevicesPresetFilter } from '../types/index.js';
 import { getFleetCisSummary, scanFleetCis } from '../services/api.js';
 import type { FleetCisSummary } from '../types/index.js';
-import { isSuperAdmin, canMutateFleet } from '../utils/permissions.js';
+import { canMutateFleet } from '../utils/permissions.js';
 
 interface FleetDashboardProps {
   devices: Device[];
@@ -27,7 +27,6 @@ interface FleetDashboardProps {
   onSelectDevice: (device: Device) => void;
   onNavigateDevices: (preset?: DevicesPresetFilter) => void;
   onOpenInstaller?: () => void;
-  onOpenOnboarding?: () => void;
   currentUser?: AuthUser | null;
 }
 
@@ -38,7 +37,6 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
   onSelectDevice,
   onNavigateDevices,
   onOpenInstaller,
-  onOpenOnboarding,
   currentUser
 }) => {
   const canMutate = canMutateFleet(currentUser);
@@ -338,17 +336,12 @@ export const FleetDashboard: React.FC<FleetDashboardProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.85rem' }}>
             <div style={{ fontWeight: 700, fontSize: '1.08rem' }}>No Endpoints Enrolled Yet</div>
             <div style={{ fontSize: '0.84rem', color: 'var(--text-muted)', maxWidth: '540px' }}>
-              No devices have been enrolled yet. Deploy an agent installer to your first endpoint, or launch the Setup Wizard to import existing devices.
+              No devices have been enrolled yet. Deploy an agent installer to your first endpoint, or open Agent Migrations to import existing devices.
             </div>
             <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap', justifyContent: 'center', marginTop: '0.35rem' }}>
               {onOpenInstaller && canMutate && (
                 <button className="btn-glass btn-primary" onClick={onOpenInstaller}>
                   <Download size={14} /> Deploy Agent
-                </button>
-              )}
-              {onOpenOnboarding && isSuperAdmin(currentUser) && (
-                <button className="btn-glass" onClick={onOpenOnboarding}>
-                  Launch Setup Wizard
                 </button>
               )}
             </div>

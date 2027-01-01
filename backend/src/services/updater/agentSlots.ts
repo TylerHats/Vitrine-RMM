@@ -18,6 +18,37 @@ export type AgentSlotChannel = 'stable' | 'alpha';
 export const MIN_SUPPORTED_AGENT_VERSION = '2.4.0';
 export const SUPPORTED_PROTOCOL_VERSIONS = [1, 2, 3];
 
+export interface AgentSlotProgress {
+  active: boolean;
+  family: AgentFamily;
+  operation: 'github' | 'local' | 'upload' | null;
+  phase: string;
+  label: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  startedAt: string | null;
+  error: string | null;
+}
+
+const slotProgressState: Record<AgentFamily, AgentSlotProgress> = {
+  windows: { active: false, family: 'windows', operation: null, phase: 'idle', label: '', percent: 0, downloadedBytes: 0, totalBytes: null, startedAt: null, error: null },
+  linux: { active: false, family: 'linux', operation: null, phase: 'idle', label: '', percent: 0, downloadedBytes: 0, totalBytes: null, startedAt: null, error: null },
+  macos: { active: false, family: 'macos', operation: null, phase: 'idle', label: '', percent: 0, downloadedBytes: 0, totalBytes: null, startedAt: null, error: null }
+};
+
+function setSlotProgress(family: AgentFamily, patch: Partial<AgentSlotProgress>): void {
+  slotProgressState[family] = { ...slotProgressState[family], ...patch };
+}
+
+export function getAllAgentSlotProgress(): Record<AgentFamily, AgentSlotProgress> {
+  return {
+    windows: { ...slotProgressState.windows },
+    linux: { ...slotProgressState.linux },
+    macos: { ...slotProgressState.macos }
+  };
+}
+
 const RAW_GITHUB_REPO = String(process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim();
 const GITHUB_REPO =
   /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(RAW_GITHUB_REPO) && !RAW_GITHUB_REPO.includes('..')
@@ -1132,8 +1163,20 @@ export async function installAgentSlotFromUpload(
   const bundleSha256 = crypto.createHash('sha256').update(tarBuf).digest('hex');
   return withAgentSlotLock(family, async () => {
     const stagingDir = getAgentSlotStagingDir(family);
+    setSlotProgress(family, {
+      active: true,
+      operation: 'upload',
+      phase: 'extracting',
+      label: 'Validating & extracting uploaded bundle...',
+      percent: 35,
+      downloadedBytes: tarBuf.length,
+      totalBytes: tarBuf.length,
+      startedAt: new Date().toISOString(),
+      error: null
+    });
     try {
       const files = await extractValidatedAgentBundle(tarBuf, family, stagingDir);
+      setSlotProgress(family, { phase: 'activating', label: 'Activating & signing agent slot...', percent: 85 });
       const meta: AgentSlotMetadata = {
         family,
         version: cleanSlotSemver(opts.version) || cleanSlotSemver(APP_VERSION) || APP_VERSION,
@@ -1159,7 +1202,11 @@ export async function installAgentSlotFromUpload(
         opts.actor || 'admin',
         `Updated ${family} agent slot to v${meta.version} from manual bundle upload (sha256=${bundleSha256.slice(0, 12)}).`
       );
+      setSlotProgress(family, { active: false, phase: 'completed', label: 'Upload activated', percent: 100 });
       return { success: true, slot: meta };
+    } catch (err: any) {
+      setSlotProgress(family, { active: false, phase: 'failed', label: 'Upload failed', error: err?.message || 'Upload failed' });
+      throw err;
     } finally {
       try {
         if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });
@@ -1172,6 +1219,18 @@ export async function installAgentSlotFromGithub(
   family: AgentFamily,
   opts: { channel?: AgentSlotChannel; actor?: string } = {}
 ): Promise<{ success: boolean; slot: AgentSlotMetadata }> {
+  setSlotProgress(family, {
+    active: true,
+    operation: 'github',
+    phase: 'catalog',
+    label: 'Fetching GitHub release catalog...',
+    percent: 5,
+    downloadedBytes: 0,
+    totalBytes: null,
+    startedAt: new Date().toISOString(),
+    error: null
+  });
+  try {
   const catalog = await refreshAgentSlotsCatalog(true);
   const channels = getAgentSlotChannels();
   const targetChannel: AgentSlotChannel = opts.channel === 'alpha' || (!opts.channel && channels[family] === 'alpha') ? 'alpha' : 'stable';
@@ -1187,17 +1246,33 @@ export async function installAgentSlotFromGithub(
     );
   }
 
+  setSlotProgress(family, {
+    phase: 'downloading',
+    label: `Downloading ${AGENT_SLOT_SPECS[family].bundleAsset}...`,
+    percent: 10
+  });
   const tarRes = await safeOutboundFetch(candidate.downloadUrl, {
     method: 'GET',
     timeoutMs: 45_000,
     maxBytes: MAX_AGENT_BUNDLE_BYTES,
     maxRedirects: 5,
-    headers: { 'User-Agent': `Vitrine-RMM/${APP_VERSION}` }
+    headers: { 'User-Agent': `Vitrine-RMM/${APP_VERSION}` },
+    onProgress: (downloaded, total) => {
+      const pct = total && total > 0 ? Math.min(70, 10 + Math.round((downloaded / total) * 60)) : Math.min(68, 10 + Math.round(downloaded / (512 * 1024)));
+      setSlotProgress(family, {
+        phase: 'downloading',
+        label: `Downloading ${AGENT_SLOT_SPECS[family].bundleAsset}...`,
+        percent: pct,
+        downloadedBytes: downloaded,
+        totalBytes: total
+      });
+    }
   });
   if (!tarRes.ok || !tarRes.bodyBuffer || tarRes.bodyBuffer.length < 4096) {
     throw new Error(`Failed downloading ${AGENT_SLOT_SPECS[family].bundleAsset} (HTTP ${tarRes.status}).`);
   }
 
+  setSlotProgress(family, { phase: 'verifying', label: 'Verifying SHA-256 checksum...', percent: 75 });
   if (!candidate.sha256Url) {
     throw new Error(`Missing SHA-256 manifest URL for ${candidate.releaseTag}.`);
   }
@@ -1224,10 +1299,12 @@ export async function installAgentSlotFromGithub(
     throw new Error(`Downloaded ${AGENT_SLOT_SPECS[family].bundleAsset} failed SHA-256 verification.`);
   }
 
-  return withAgentSlotLock(family, async () => {
+  return await withAgentSlotLock(family, async () => {
     const stagingDir = getAgentSlotStagingDir(family);
     try {
+      setSlotProgress(family, { phase: 'extracting', label: 'Extracting & validating binaries...', percent: 84 });
       const files = await extractValidatedAgentBundle(tarRes.bodyBuffer, family, stagingDir);
+      setSlotProgress(family, { phase: 'activating', label: 'Activating & signing agent slot...', percent: 92 });
       const meta: AgentSlotMetadata = {
         family,
         version: candidate.version,
@@ -1252,6 +1329,7 @@ export async function installAgentSlotFromGithub(
         opts.actor || 'admin',
         `Updated ${family} agent slot to v${meta.version} (${meta.releaseTag}, channel=${targetChannel}).`
       );
+      setSlotProgress(family, { active: false, phase: 'completed', label: 'Slot updated', percent: 100 });
       return { success: true, slot: meta };
     } finally {
       try {
@@ -1259,6 +1337,10 @@ export async function installAgentSlotFromGithub(
       } catch {}
     }
   });
+  } catch (err: any) {
+    setSlotProgress(family, { active: false, phase: 'failed', label: 'Update failed', error: err?.message || 'Update failed' });
+    throw err;
+  }
 }
 
 export async function compileAgentSlotLocally(
@@ -1275,7 +1357,24 @@ export async function compileAgentSlotLocally(
   }
   const backendDir = path.join(repoRoot, 'backend');
   const scriptRel = family === 'windows' ? 'windows-agent/build.sh' : 'posix-agent/build.sh';
-  await execFileAsync('bash', [scriptRel], { cwd: backendDir, timeout: 180_000 });
+  setSlotProgress(family, {
+    active: true,
+    operation: 'local',
+    phase: 'compiling',
+    label: `Compiling native ${AGENT_SLOT_SPECS[family].label}...`,
+    percent: 20,
+    downloadedBytes: 0,
+    totalBytes: null,
+    startedAt: new Date().toISOString(),
+    error: null
+  });
+  try {
+    await execFileAsync('bash', [scriptRel], { cwd: backendDir, timeout: 180_000 });
+  } catch (err: any) {
+    setSlotProgress(family, { active: false, phase: 'failed', label: 'Compile failed', error: err?.message || 'Compile failed' });
+    throw err;
+  }
+  setSlotProgress(family, { phase: 'activating', label: 'Validating & activating compiled binaries...', percent: 85 });
 
   const builtDir = path.join(backendDir, 'dist', family === 'windows' ? 'windows-agents' : 'posix-agents');
   const spec = AGENT_SLOT_SPECS[family];
@@ -1322,7 +1421,11 @@ export async function compileAgentSlotLocally(
       actor,
       `Locally compiled ${family} agent slot v${meta.version} (${meta.commit}).`
     );
+    setSlotProgress(family, { active: false, phase: 'completed', label: 'Local build activated', percent: 100 });
     return { success: true, slot: meta };
+  } catch (err: any) {
+    setSlotProgress(family, { active: false, phase: 'failed', label: 'Activation failed', error: err?.message || 'Activation failed' });
+    throw err;
   } finally {
     try {
       if (fs.existsSync(stagingDir)) fs.rmSync(stagingDir, { recursive: true, force: true });

@@ -437,6 +437,7 @@ export interface SafeOutboundFetchOptions {
   allowPrivateLan?: boolean;
   allowFakeIpRange?: boolean;
   safety?: OutboundSafetyOptions;
+  onProgress?: (downloadedBytes: number, totalBytes: number | null) => void;
 }
 
 function stripCrossOriginAuthHeaders(headers: Record<string, string>): Record<string, string> {
@@ -565,6 +566,15 @@ async function performSingleSafeOutboundRequest(
 
         const chunks: Buffer[] = [];
         let received = 0;
+        let lastProgressAt = 0;
+        const rawContentLen = res.headers['content-length'];
+        const parsedContentLen = Number(Array.isArray(rawContentLen) ? rawContentLen[0] : rawContentLen);
+        const totalBytes = Number.isFinite(parsedContentLen) && parsedContentLen > 0 ? parsedContentLen : null;
+        if (options?.onProgress) {
+          try {
+            options.onProgress(0, totalBytes);
+          } catch {}
+        }
         res.on('data', (chunk: Buffer) => {
           received += chunk.length;
           if (received > maxBytes) {
@@ -572,6 +582,12 @@ async function performSingleSafeOutboundRequest(
             return;
           }
           chunks.push(Buffer.from(chunk));
+          if (options?.onProgress && received - lastProgressAt >= 64 * 1024) {
+            lastProgressAt = received;
+            try {
+              options.onProgress(received, totalBytes);
+            } catch {}
+          }
         });
         res.on('error', finishReject);
         res.on('close', () => {
@@ -580,6 +596,11 @@ async function performSingleSafeOutboundRequest(
           }
         });
         res.on('end', () => {
+          if (options?.onProgress) {
+            try {
+              options.onProgress(received, totalBytes ?? received);
+            } catch {}
+          }
           const bodyBuffer = Buffer.concat(chunks);
           finishResolve({
             response: {

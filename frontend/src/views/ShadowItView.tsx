@@ -9,6 +9,7 @@ import {
 } from '../services/api.js';
 import { canMutateFleet } from '../utils/permissions.js';
 import { ConfirmActionModal } from '../components/ConfirmActionModal.js';
+import { FloatingToastStack } from '../components/FloatingToastStack.js';
 
 interface ShadowItDetection {
   id: string;
@@ -66,7 +67,10 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
       }
       setDetections((res.detections || []) as unknown as ShadowItDetection[]);
       setNoticeIsError(false);
-      setNotice(`Scanned ${res.scannedDevices ?? 0} active endpoint(s) — flagged ${res.flaggedCount ?? 0} new unapproved tool(s).`);
+      const qCount = (res as { queuedOfflineCount?: number }).queuedOfflineCount ?? 0;
+      setNotice(
+        `Scanned ${res.scannedDevices ?? 0} online endpoint(s)${qCount > 0 ? `, queued ${qCount} offline` : ''} — flagged ${res.flaggedCount ?? 0} new unapproved tool(s).`
+      );
     } catch (err: unknown) {
       setNoticeIsError(true);
       setNotice(`Shadow IT scan failed: ${err instanceof Error ? err.message : 'Request failed'}`);
@@ -93,21 +97,20 @@ export const ShadowItView: React.FC<ShadowItViewProps> = ({ selectedTenantId = '
         )}
       </div>
 
-      {notice && (
-        <div
-          className="glass-card"
-          style={{
-            padding: '0.75rem 1.15rem',
-            background: noticeIsError ? 'rgba(239, 68, 68, 0.14)' : 'rgba(56, 189, 248, 0.1)',
-            borderColor: noticeIsError ? 'rgba(239, 68, 68, 0.35)' : 'rgba(56, 189, 248, 0.35)',
-            color: noticeIsError ? 'var(--accent-danger)' : 'var(--primary)',
-            fontSize: '0.84rem'
-          }}
-        >
-          {noticeIsError ? '⚠ ' : '✓ '}
-          {notice}
-        </div>
-      )}
+      <FloatingToastStack
+        items={
+          notice
+            ? [
+                {
+                  id: 'shadow-it-notice',
+                  message: notice,
+                  tone: noticeIsError ? 'error' : 'info',
+                  onDismiss: () => setNotice(null)
+                }
+              ]
+            : []
+        }
+      />
 
       <div className="glass-card">
         <div className="table-wrapper">

@@ -2074,3 +2074,14 @@ export async function fetchTaskActivity(params?: {
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
   return requestJson<{ items: TaskActivityItem[]; summary: TaskActivitySummary }>(`/tasks/activity${suffix}`);
 }
+
+export async function cancelDeviceTask(
+  deviceId: string,
+  taskId: string
+): Promise<{ success: boolean; taskId?: string; status?: string; error?: string }> {
+  const cleanTaskId = taskId.startsWith('at-') ? taskId.slice(3) : taskId;
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/agent-tasks/${encodeURIComponent(cleanTaskId)}`, {
+    method: 'DELETE',
+    returnErrorPayload: true
+  });
+}

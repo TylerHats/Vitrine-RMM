@@ -7,7 +7,7 @@ import {
   Terminal,
   X
 } from 'lucide-react';
-import { fetchTaskActivity, type TaskActivityItem } from '../services/api.js';
+import { cancelDeviceTask, fetchTaskActivity, type TaskActivityItem } from '../services/api.js';
 import {
   formatTaskTimestamp,
   getTaskKindMeta,
@@ -67,6 +67,7 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
 }) => {
   const [polledTask, setPolledTask] = useState<TaskActivityItem | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [copiedTaskId, setCopiedTaskId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
 
@@ -504,13 +505,44 @@ export const TaskDetailModal: React.FC<TaskDetailModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', borderTop: '1px solid var(--glass-border)', paddingTop: '0.75rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '0.5rem', borderTop: '1px solid var(--glass-border)', paddingTop: '0.75rem', flexWrap: 'wrap' }}>
           <span style={{ fontSize: '0.7rem', color: 'var(--text-dim)', fontFamily: 'var(--font-mono)' }}>
             ID: {liveTask.id}
           </span>
-          <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.78rem', padding: '0.35rem 0.9rem' }} onClick={onClose}>
-            Close
-          </button>
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+            {liveTask.source === 'agent_task' && liveTask.deviceId && (liveTask.status === 'pending' || liveTask.status === 'running') && (
+              <button
+                type="button"
+                className="btn-glass btn-danger"
+                style={{ fontSize: '0.76rem', padding: '0.32rem 0.75rem' }}
+                disabled={cancelling}
+                onClick={async () => {
+                  if (!liveTask.deviceId || cancelling) return;
+                  setCancelling(true);
+                  try {
+                    const res = await cancelDeviceTask(liveTask.deviceId, liveTask.id);
+                    if (res.success) {
+                      const updated: TaskActivityItem = {
+                        ...liveTask,
+                        status: 'failed',
+                        rawStatus: 'cancelled',
+                        output: liveTask.output || 'Cancelled by technician.'
+                      };
+                      setPolledTask(updated);
+                      onTaskUpdated?.(updated);
+                    }
+                  } finally {
+                    setCancelling(false);
+                  }
+                }}
+              >
+                {cancelling ? 'Cancelling...' : 'Cancel Pending Task'}
+              </button>
+            )}
+            <button type="button" className="btn-glass btn-primary" style={{ fontSize: '0.78rem', padding: '0.35rem 0.9rem' }} onClick={onClose}>
+              Close
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -13,7 +13,6 @@ import {
   Settings,
   Sun,
   Moon,
-  Sparkles,
   FileText,
   BellRing,
   BookOpen,
@@ -35,7 +34,6 @@ interface SidebarProps {
   onToggleTheme: () => void;
   brandName: string;
   brandLogoUrl?: string;
-  onOpenOnboarding: () => void;
   onOpenQbr: () => void;
   isMobileOpen?: boolean;
   onCloseMobile?: () => void;
@@ -51,7 +49,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onToggleTheme,
   brandName,
   brandLogoUrl,
-  onOpenOnboarding,
   onOpenQbr,
   isMobileOpen = false,
   onCloseMobile,
@@ -180,21 +177,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
             <FileText size={18} />
             <span>Quarterly Client Report</span>
           </button>
-
-          {isSuperAdmin && (
-            <button
-              type="button"
-              className="nav-item"
-              onClick={() => {
-                onOpenOnboarding();
-                if (onCloseMobile) onCloseMobile();
-              }}
-              id="nav-setup-wizard"
-            >
-              <Sparkles size={18} style={{ color: 'var(--primary)' }} />
-              <span>Setup Wizard</span>
-            </button>
-          )}
         </nav>
 
         <div className="sidebar-footer">

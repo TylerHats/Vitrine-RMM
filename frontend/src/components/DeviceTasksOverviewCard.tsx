@@ -3,9 +3,11 @@ import {
   ChevronRight,
   ExternalLink,
   ListChecks,
-  RefreshCw
+  RefreshCw,
+  XCircle
 } from 'lucide-react';
 import {
+  cancelDeviceTask,
   fetchTaskActivity,
   type TaskActivityItem,
   type TaskActivitySummary
@@ -283,6 +285,28 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexShrink: 0 }}>
             {renderTaskSeverityPill(item.severity, item.status)}
             {renderTaskStatusPill(item.status)}
+            {item.source === 'agent_task' && item.deviceId && (item.status === 'pending' || item.status === 'running') && (
+              <button
+                type="button"
+                className="btn-glass btn-icon"
+                title="Cancel queued task"
+                style={{ width: '24px', height: '24px', padding: 0, color: '#f87171' }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void cancelDeviceTask(item.deviceId!, item.id).then((res) => {
+                    if (res.success) {
+                      setItems((prev) =>
+                        prev.map((it) =>
+                          it.id === item.id ? { ...it, status: 'failed', rawStatus: 'cancelled' } : it
+                        )
+                      );
+                    }
+                  });
+                }}
+              >
+                <XCircle size={13} />
+              </button>
+            )}
             <ChevronRight size={14} color="var(--text-dim)" />
           </div>
         </div>

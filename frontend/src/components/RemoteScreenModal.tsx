@@ -3561,7 +3561,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   id="vitrine-annotation-overlay-canvas"
                   style={{
                     position: 'absolute',
-                    zIndex: 35,
+                    zIndex: 15,
                     pointerEvents: annotateActive ? 'auto' : 'none',
                     cursor: annotateActive ? 'crosshair' : 'default'
                   }}

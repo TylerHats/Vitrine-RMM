@@ -100,6 +100,28 @@ export async function createSite(data: {
   });
 }
 
+export async function updateSite(
+  id: string,
+  data: { name: string; subnet: string }
+): Promise<{ success: boolean; site?: { id: string; tenant_id: string; name: string; subnet: string; device_count?: number }; error?: string }> {
+  return requestJson(`/sites/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+    returnErrorPayload: true
+  });
+}
+
+export async function deleteSite(
+  id: string,
+  mode: 'orphan' | 'offboard' = 'orphan'
+): Promise<{ success: boolean; mfaRequired?: boolean; mode?: 'orphan' | 'offboard'; affectedDevices?: number; error?: string }> {
+  return requestJson(`/sites/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    body: JSON.stringify({ mode }),
+    returnErrorPayload: true
+  });
+}
+
 export async function fetchNotifications(): Promise<AppNotification[]> {
   return requestJson<AppNotification[]>('/notifications');
 }
@@ -611,6 +633,42 @@ export async function deleteAgentUpdatePolicy(id: string): Promise<{ success: bo
 
 export async function fetchAgentFleetUpdateStatus(): Promise<{ fleet: AgentFleetUpdateItem[] }> {
   return requestJson('/updater/agent-fleet');
+}
+
+export interface SystemUpdateProgress {
+  active: boolean;
+  operation: 'update' | 'rollback' | null;
+  phase: string;
+  label: string;
+  percent: number;
+  startedAt: string | null;
+  updatedAt: string | null;
+  targetVersion: string | null;
+  actor: string | null;
+  restarting: boolean;
+  logs: string[];
+  error: string | null;
+}
+
+export interface AgentSlotProgress {
+  active: boolean;
+  family: AgentFamily;
+  operation: 'github' | 'local' | 'upload' | null;
+  phase: string;
+  label: string;
+  percent: number;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  startedAt: string | null;
+  error: string | null;
+}
+
+export async function fetchSystemUpdateProgress(): Promise<SystemUpdateProgress> {
+  return requestJson('/updater/progress', { suppressAuthEvent: true, suppressMfaEvent: true });
+}
+
+export async function fetchAgentSlotProgress(): Promise<{ slots: Record<AgentFamily, AgentSlotProgress> }> {
+  return requestJson('/updater/agent-slots/progress', { suppressMfaEvent: true });
 }
 
 export async function fetchAgentSlotsStatus(refresh = false): Promise<AgentSlotsOverview> {

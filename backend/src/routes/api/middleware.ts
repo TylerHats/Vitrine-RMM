@@ -23,6 +23,7 @@ import {
   constantTimeEquals
 } from '../../services/vault/index.js';
 import { safeJsonParse } from '../../utils/json.js';
+import { systemUpdaterService } from '../../services/updater/index.js';
 export { safeJsonParse, constantTimeEquals };
 
 export function sendApprovalBlockedResponse(
@@ -803,6 +804,7 @@ export function getRequiredRoutePermission(
         pathname === '/api/updater/agent-policies' ||
         pathname === '/api/updater/agent-fleet' ||
         pathname === '/api/updater/agent-slots' ||
+        pathname === '/api/updater/agent-slots/progress' ||
         /^\/api\/updater\/agent-slots\/[^/]+\/preflight$/.test(pathname))
     ) {
       return 'devices:read';
@@ -1076,6 +1078,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
     // Explicitly scoped public or agent-token endpoints (each enforces its own token/rate-limit check inside its handler)
     const isPublicEndpoint =
       pathname === '/api/health' ||
+      pathname === '/api/updater/progress' ||
       pathname === '/api/agent/enroll' ||
       pathname === '/api/agent/consent-response' ||
       pathname === '/api/agent/checkin' ||
@@ -1125,6 +1128,23 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
 
     if (isPublicEndpoint) {
       return;
+    }
+
+    // Pause non-agent console writes while a live server update or rollback is actively running
+    if (
+      systemUpdaterService.isOperationInProgress() &&
+      request.method !== 'GET' &&
+      request.method !== 'HEAD' &&
+      request.method !== 'OPTIONS' &&
+      !pathname.startsWith('/api/agent/') &&
+      pathname !== '/api/auth/logout' &&
+      pathname !== '/api/auth/status'
+    ) {
+      return reply.status(503).send({
+        error: 'Vitrine RMM is currently applying a live server update. Actions are temporarily paused until the restart completes.',
+        maintenance: true,
+        updateProgress: systemUpdaterService.getOperationProgress(false)
+      });
     }
 
     if (!request.auth) {

@@ -76,6 +76,7 @@ $normSerFn = {
   return $n
 }
 $wmiPredictByKey = @{}
+$wmiSmartByKey = @{}
 try {
   Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus -ErrorAction SilentlyContinue | ForEach-Object {
     if ($_.InstanceName) {
@@ -83,6 +84,75 @@ try {
     }
   }
 } catch {}
+try {
+  Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_ATAPISmartData -ErrorAction SilentlyContinue | ForEach-Object {
+    if (-not $_.InstanceName -or -not $_.VendorSpecific) { return }
+    $vs = [byte[]]$_.VendorSpecific
+    $parsed = @{ tempC = $null; poh = $null; realloc = $null; pending = $null; uncorr = $null }
+    for ($off = 2; $off + 11 -lt $vs.Length; $off += 12) {
+      $attrId = [int]$vs[$off]
+      if ($attrId -eq 0) { continue }
+      $rawVal = [uint64]([uint64]$vs[$off + 5] -bor ([uint64]$vs[$off + 6] -shl 8) -bor ([uint64]$vs[$off + 7] -shl 16) -bor ([uint64]$vs[$off + 8] -shl 24))
+      if ($attrId -eq 194 -or $attrId -eq 190) {
+        $t = [int]$vs[$off + 5]
+        if ($t -gt 0 -and $t -lt 120 -and ($attrId -eq 194 -or $parsed.tempC -eq $null)) { $parsed.tempC = $t }
+      } elseif ($attrId -eq 9 -and $rawVal -gt 0) {
+        $parsed.poh = [long]$rawVal
+      } elseif ($attrId -eq 5) {
+        $parsed.realloc = [long]$rawVal
+      } elseif ($attrId -eq 197) {
+        $parsed.pending = [long]$rawVal
+      } elseif ($attrId -eq 198) {
+        $parsed.uncorr = [long]$rawVal
+      }
+    }
+    $wmiSmartByKey[([string]$_.InstanceName).ToLower()] = $parsed
+  }
+} catch {}
+
+$evalSmartHealth = {
+  param($entry)
+  $reasons = @()
+  $level = 'healthy'
+  $rawH = ([string]$entry.health).Trim()
+  $isFlash = (([string]$entry.mediaType) -match 'SSD|SCM') -or (([string]$entry.busType) -match 'NVMe')
+  if ($rawH -match 'predict|fail|unhealth|crit') {
+    $level = 'critical'
+    $reasons += if ($rawH -match 'predict') { 'SMART failure predicted' } else { "OS reported $rawH" }
+  } elseif ($rawH -match 'warn|degrad|caution') {
+    if ($level -eq 'healthy') { $level = 'warning' }
+    $reasons += "OS reported $rawH"
+  }
+  $realloc = if ($entry.reallocatedSectors -ne $null) { [long]$entry.reallocatedSectors } else { 0 }
+  $pending = if ($entry.pendingSectors -ne $null) { [long]$entry.pendingSectors } else { 0 }
+  $uncorr = if ($entry.uncorrectableSectors -ne $null) { [long]$entry.uncorrectableSectors } else { 0 }
+  if ($realloc -ge 10) { $level = 'critical'; $reasons += "$realloc reallocated sectors" }
+  elseif ($realloc -gt 0) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "$realloc reallocated sectors" }
+  if ($pending -ge 10) { $level = 'critical'; $reasons += "$pending pending sectors" }
+  elseif ($pending -gt 0) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "$pending pending sectors" }
+  if ($uncorr -ge 10) { $level = 'critical'; $reasons += "$uncorr uncorrectable sectors" }
+  elseif ($uncorr -gt 0) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "$uncorr uncorrectable sectors" }
+  $rErr = if ($entry.readErrors -ne $null) { [long]$entry.readErrors } else { 0 }
+  $wErr = if ($entry.writeErrors -ne $null) { [long]$entry.writeErrors } else { 0 }
+  if (($rErr + $wErr) -ge 50) { $level = 'critical'; $reasons += "$($rErr + $wErr) read/write errors" }
+  elseif (($rErr + $wErr) -gt 0) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "$($rErr + $wErr) read/write errors" }
+  if ($entry.temperatureC -ne $null) {
+    $t = [int]$entry.temperatureC
+    $critT = if ($isFlash) { 75 } else { 65 }
+    $warnT = if ($isFlash) { 65 } else { 52 }
+    if ($t -ge $critT) { $level = 'critical'; $reasons += "Critical temp (\${t}C)" }
+    elseif ($t -ge $warnT) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "Elevated temp (\${t}C)" }
+  }
+  if ($isFlash -and $entry.wearPct -ne $null) {
+    $w = [int]$entry.wearPct
+    if ($w -ge 90) { $level = 'critical'; $reasons += "Critical wear (\${w}% used)" }
+    elseif ($w -ge 75) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "High wear (\${w}% used)" }
+  }
+  $entry.healthLevel = $level
+  $entry.healthReasons = @($reasons)
+  if ($level -eq 'critical' -and $rawH -notmatch 'predict|fail|unhealth|crit') { $entry.health = 'Critical' }
+  elseif ($level -eq 'warning' -and $rawH -notmatch 'warn|degrad|caution') { $entry.health = 'Warning' }
+}
 
 $physDisks = @()
 $physConsumed = @{}
@@ -96,6 +166,12 @@ try {
     $uidStr = ([string]$_.UniqueId).Trim().ToLower()
     $serStr = ([string]$_.SerialNumber).Trim()
     $nSer = & $normSerFn $serStr
+    $mTypeStr = [string]$_.MediaType
+    $bTypeStr = [string]$_.BusType
+    $isFlash = ($mTypeStr -match 'SSD|SCM') -or ($bTypeStr -match 'NVMe')
+    $tempVal = if ($rel -and $rel.Temperature -ne $null -and [int]$rel.Temperature -gt 0 -and [int]$rel.Temperature -lt 120) { [int]$rel.Temperature } else { $null }
+    $wearVal = if ($isFlash -and $rel -and $rel.Wear -ne $null -and [int]$rel.Wear -ge 0 -and [int]$rel.Wear -le 100) { [int]$rel.Wear } else { $null }
+    $pohVal = if ($rel -and $rel.PowerOnHours -ne $null -and [long]$rel.PowerOnHours -gt 0) { [long]$rel.PowerOnHours } else { $null }
     $physDisks += @{
       deviceId = $devIdStr
       uniqueId = $uidStr
@@ -105,17 +181,20 @@ try {
       serialNumber = $serStr
       normSerial = $nSer
       firmwareVersion = ([string]$_.FirmwareVersion).Trim()
-      mediaType = [string]$_.MediaType
-      busType = [string]$_.BusType
+      mediaType = $mTypeStr
+      busType = $bTypeStr
       health = [string]$_.HealthStatus
       operationalStatus = (@($_.OperationalStatus) -join ', ')
       sizeGb = $szGb
       spindleSpeed = if ($_.SpindleSpeed -ne $null -and [int]$_.SpindleSpeed -gt 0) { [int]$_.SpindleSpeed } else { $null }
-      temperatureC = if ($rel -and $rel.Temperature -ne $null) { [int]$rel.Temperature } else { $null }
-      wearPct = if ($rel -and $rel.Wear -ne $null) { [int]$rel.Wear } else { $null }
-      powerOnHours = if ($rel -and $rel.PowerOnHours -ne $null) { [long]$rel.PowerOnHours } else { $null }
+      temperatureC = $tempVal
+      wearPct = $wearVal
+      powerOnHours = $pohVal
       readErrors = if ($rel -and $rel.ReadErrorsTotal -ne $null) { [long]$rel.ReadErrorsTotal } else { $null }
       writeErrors = if ($rel -and $rel.WriteErrorsTotal -ne $null) { [long]$rel.WriteErrorsTotal } else { $null }
+      reallocatedSectors = $null
+      pendingSectors = $null
+      uncorrectableSectors = $null
     }
   }
 } catch {}
@@ -223,24 +302,33 @@ for ($i = 0; $i -lt $physDisks.Count; $i++) {
   }
 }
 
-# Supplement from Win32_DiskDrive & apply MSStorageDriver_FailurePredictStatus alerts
+# Supplement from Win32_DiskDrive & apply MSStorageDriver_FailurePredictStatus + ATAPI SMART data
 try {
   Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object {
     $devIdStr = ([string]$_.Index).Trim()
     $serStr = ([string]$_.SerialNumber).Trim()
     $nSer = & $normSerFn $serStr
     $predictFail = $false
+    $ataData = $null
     if ($_.PNPDeviceID) {
       $pnpLow = ([string]$_.PNPDeviceID).ToLower()
       foreach ($k in $wmiPredictByKey.Keys) {
         if ($k.Contains($pnpLow) -and $wmiPredictByKey[$k]) { $predictFail = $true; break }
       }
+      foreach ($k in $wmiSmartByKey.Keys) {
+        if ($k.Contains($pnpLow)) { $ataData = $wmiSmartByKey[$k]; break }
+      }
     }
     if (($devIdStr -ne '' -and $seenDiskNumbers.ContainsKey($devIdStr)) -or ($nSer -and $seenNormSerials.ContainsKey($nSer))) {
-      if ($predictFail) {
-        foreach ($entry in $smartList) {
-          if (($devIdStr -ne '' -and $entry.deviceId -eq $devIdStr) -or ($nSer -and (& $normSerFn ([string]$entry.serialNumber)) -eq $nSer)) {
-            $entry.health = 'Warning (SMART Predict Failure)'
+      foreach ($entry in $smartList) {
+        if (($devIdStr -ne '' -and $entry.deviceId -eq $devIdStr) -or ($nSer -and (& $normSerFn ([string]$entry.serialNumber)) -eq $nSer)) {
+          if ($predictFail) { $entry.health = 'Warning (SMART Predict Failure)' }
+          if ($ataData) {
+            if (($entry.temperatureC -eq $null -or [int]$entry.temperatureC -le 0) -and $ataData.tempC -ne $null) { $entry.temperatureC = $ataData.tempC }
+            if (($entry.powerOnHours -eq $null -or [long]$entry.powerOnHours -le 0) -and $ataData.poh -ne $null) { $entry.powerOnHours = $ataData.poh }
+            if ($ataData.realloc -ne $null) { $entry.reallocatedSectors = $ataData.realloc }
+            if ($ataData.pending -ne $null) { $entry.pendingSectors = $ataData.pending }
+            if ($ataData.uncorr -ne $null) { $entry.uncorrectableSectors = $ataData.uncorr }
           }
         }
       }
@@ -263,11 +351,14 @@ try {
       operationalStatus = [string]$_.Status
       sizeGb = $szGb
       spindleSpeed = $null
-      temperatureC = $null
+      temperatureC = if ($ataData) { $ataData.tempC } else { $null }
       wearPct = $null
-      powerOnHours = $null
+      powerOnHours = if ($ataData) { $ataData.poh } else { $null }
       readErrors = $null
       writeErrors = $null
+      reallocatedSectors = if ($ataData) { $ataData.realloc } else { $null }
+      pendingSectors = if ($ataData) { $ataData.pending } else { $null }
+      uncorrectableSectors = if ($ataData) { $ataData.uncorr } else { $null }
     }
   }
 } catch {}
@@ -298,9 +389,16 @@ try {
       powerOnHours = $null
       readErrors = $null
       writeErrors = $null
+      reallocatedSectors = $null
+      pendingSectors = $null
+      uncorrectableSectors = $null
     }
   }
 } catch {}
+
+foreach ($entry in $smartList) {
+  & $evalSmartHealth $entry
+}
 
 $smartList = @($smartList | Sort-Object { $n = 0; if ([int]::TryParse([string]$_.deviceId, [ref]$n)) { $n } else { 999 } })
 $out.smart = $smartList

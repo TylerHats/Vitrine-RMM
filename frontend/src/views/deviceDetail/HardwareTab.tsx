@@ -672,17 +672,102 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', maxHeight: '340px', overflowY: 'auto' }}>
                   {smartDetails.map((sd, i) => {
                     const driveTitle = readStr(sd, 'model', 'device') || `Drive ${i + 1}`;
-                    const healthStr = readStr(sd, 'health', 'status') || 'Healthy';
-                    const tempC = readNum(sd, 'temperatureC', 'tempC');
-                    const wearPct = readNum(sd, 'wearPct');
-                    const powerOnHours = readNum(sd, 'powerOnHours');
+                    const rawHealthStr = readStr(sd, 'health', 'status') || 'Healthy';
+                    const rawTempC = readNum(sd, 'temperatureC', 'tempC');
+                    const tempC = rawTempC != null && rawTempC > 0 && rawTempC < 120 ? rawTempC : null;
+                    const rawPoh = readNum(sd, 'powerOnHours');
+                    const powerOnHours = rawPoh != null && rawPoh > 0 ? rawPoh : null;
                     const readErrs = readNum(sd, 'readErrors');
                     const writeErrs = readNum(sd, 'writeErrors');
+                    const reallocSectors = readNum(sd, 'reallocatedSectors');
+                    const pendingSectors = readNum(sd, 'pendingSectors');
+                    const uncorrSectors = readNum(sd, 'uncorrectableSectors');
                     const sizeGb = readNum(sd, 'sizeGb');
                     const busType = readStr(sd, 'busType', 'interfaceType');
                     const mediaType = readStr(sd, 'mediaType');
                     const serial = readStr(sd, 'serialNumber', 'serial');
                     const firmware = readStr(sd, 'firmwareVersion', 'firmware');
+                    const isFlashDrive =
+                      /ssd|scm/i.test(mediaType) ||
+                      /nvme/i.test(busType) ||
+                      /ssd|nvme|sn\d{3}/i.test(driveTitle);
+                    const rawWearPct = readNum(sd, 'wearPct');
+                    const wearPct = isFlashDrive && rawWearPct != null && rawWearPct >= 0 && rawWearPct <= 100 ? rawWearPct : null;
+
+                    const reportedReasons = Array.isArray(sd.healthReasons)
+                      ? sd.healthReasons.map((r) => String(r || '').trim()).filter(Boolean)
+                      : [];
+                    const reasons: string[] = [...reportedReasons];
+                    let level: 'healthy' | 'warning' | 'critical' =
+                      sd.healthLevel === 'critical'
+                        ? 'critical'
+                        : sd.healthLevel === 'warning'
+                          ? 'warning'
+                          : 'healthy';
+                    if (reasons.length === 0) {
+                      if (/predict|fail|unhealth|crit/i.test(rawHealthStr)) {
+                        level = 'critical';
+                        reasons.push(/predict/i.test(rawHealthStr) ? 'SMART failure predicted' : `OS reported ${rawHealthStr}`);
+                      } else if (/warn|degrad|caution/i.test(rawHealthStr)) {
+                        if (level === 'healthy') level = 'warning';
+                        reasons.push(`OS reported ${rawHealthStr}`);
+                      }
+                      if (reallocSectors != null && reallocSectors > 0) {
+                        level = reallocSectors >= 10 ? 'critical' : level === 'healthy' ? 'warning' : level;
+                        reasons.push(`${reallocSectors} reallocated sectors`);
+                      }
+                      if (pendingSectors != null && pendingSectors > 0) {
+                        level = pendingSectors >= 10 ? 'critical' : level === 'healthy' ? 'warning' : level;
+                        reasons.push(`${pendingSectors} pending sectors`);
+                      }
+                      if (uncorrSectors != null && uncorrSectors > 0) {
+                        level = uncorrSectors >= 10 ? 'critical' : level === 'healthy' ? 'warning' : level;
+                        reasons.push(`${uncorrSectors} uncorrectable sectors`);
+                      }
+                      const totalIoErr = (readErrs || 0) + (writeErrs || 0);
+                      if (totalIoErr > 0) {
+                        level = totalIoErr >= 50 ? 'critical' : level === 'healthy' ? 'warning' : level;
+                        reasons.push(`${totalIoErr} read/write errors`);
+                      }
+                      if (tempC != null) {
+                        const critT = isFlashDrive ? 75 : 65;
+                        const warnT = isFlashDrive ? 65 : 52;
+                        if (tempC >= critT) {
+                          level = 'critical';
+                          reasons.push(`Critical temp (${tempC}°C)`);
+                        } else if (tempC >= warnT) {
+                          if (level === 'healthy') level = 'warning';
+                          reasons.push(`Elevated temp (${tempC}°C)`);
+                        }
+                      }
+                      if (wearPct != null) {
+                        if (wearPct >= 90) {
+                          level = 'critical';
+                          reasons.push(`Critical wear (${wearPct}% used)`);
+                        } else if (wearPct >= 75) {
+                          if (level === 'healthy') level = 'warning';
+                          reasons.push(`High wear (${wearPct}% used)`);
+                        }
+                      }
+                    }
+                    const badgeLabel =
+                      level === 'critical'
+                        ? /predict/i.test(rawHealthStr) ? 'Critical (SMART)' : 'Critical'
+                        : level === 'warning'
+                          ? 'Warning'
+                          : rawHealthStr;
+                    const badgeColor =
+                      level === 'critical'
+                        ? '#f87171'
+                        : level === 'warning'
+                          ? '#fbbf24'
+                          : 'var(--accent-success)';
+                    const borderColor =
+                      level === 'critical'
+                        ? 'rgba(239, 68, 68, 0.42)'
+                        : level === 'warning'
+                          ? 'rgba(245, 158, 11, 0.38)'
+                          : 'var(--glass-border)';
                     return (
                       <div
                         key={i}
@@ -690,11 +775,11 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                           padding: '0.55rem 0.7rem',
                           borderRadius: '6px',
                           background: 'var(--surface-panel-muted)',
-                          border: '1px solid var(--glass-border)',
+                          border: `1px solid ${borderColor}`,
                           fontSize: '0.76rem'
                         }}
                       >
-                        <div style={{ display: 'flex', justifyContent: 'space-between', fontWeight: 600, gap: '0.4rem' }}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontWeight: 600, gap: '0.4rem' }}>
                           <span>
                             {driveTitle}
                             {sizeGb != null && sizeGb > 0 ? (
@@ -703,23 +788,38 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                               </span>
                             ) : null}
                           </span>
-                          <span style={{ color: /fail|warn|degrad|unhealth|crit/i.test(healthStr) ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
-                            {healthStr}
+                          <span
+                            className={`status-pill ${level === 'critical' ? 'status-critical' : level === 'warning' ? 'status-reboot' : 'status-online'}`}
+                            style={{ fontSize: '0.65rem', padding: '0.08rem 0.44rem', color: badgeColor }}
+                          >
+                            {badgeLabel}
                           </span>
                         </div>
-                        <div style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.15rem' }}>
+                        <div style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.18rem' }}>
                           {[
                             busType || null,
-                            mediaType || null,
+                            mediaType && mediaType !== 'Unspecified' && mediaType !== 'Unknown' ? mediaType : null,
                             tempC != null ? `Temp: ${tempC}°C` : null,
-                            wearPct != null ? `Wear: ${wearPct}%` : null,
-                            powerOnHours != null ? `${powerOnHours}h` : null,
+                            powerOnHours != null ? `${powerOnHours.toLocaleString()}h` : null,
                             readErrs != null && readErrs > 0 ? `Read Err: ${readErrs}` : null,
                             writeErrs != null && writeErrs > 0 ? `Write Err: ${writeErrs}` : null
                           ]
                             .filter(Boolean)
                             .join(' • ') || 'Reported via OS SMART provider'}
+                          {wearPct != null && (
+                            <span
+                              title="NAND flash endurance consumed (0% = minimal wear, 100% = rated endurance reached)"
+                              style={{ marginLeft: '0.35rem', color: wearPct >= 90 ? '#f87171' : wearPct >= 75 ? '#fbbf24' : 'var(--text-dim)' }}
+                            >
+                              • Wear Used: {wearPct}%
+                            </span>
+                          )}
                         </div>
+                        {reasons.length > 0 && level !== 'healthy' && (
+                          <div style={{ fontSize: '0.69rem', color: badgeColor, marginTop: '0.2rem', fontWeight: 500 }}>
+                            {reasons.join(' • ')}
+                          </div>
+                        )}
                         {(serial || firmware) && (
                           <div style={{ fontSize: '0.68rem', color: 'var(--text-dim)', marginTop: '0.15rem', fontFamily: 'var(--font-mono)', display: 'flex', gap: '0.6rem', flexWrap: 'wrap' }}>
                             {serial && <span>S/N: {serial}</span>}

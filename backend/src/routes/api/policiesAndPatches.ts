@@ -47,6 +47,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
   // ============================================================================
   const formatPolicyRowForResponse = (p: any) => ({
     ...p,
+    is_active: p.tier === 'global' || p.tier === 'quicksupport' ? 1 : Number(p.is_active ?? 1),
     laps_static_password: maskSecretValue(p.laps_static_password),
     consent_skip_when_locked: Boolean(p.consent_skip_when_locked ?? 1),
     consent_skip_roles: safeJsonParse<string[]>(p.consent_skip_roles_json, ['Server', 'Domain Controller']),
@@ -304,9 +305,16 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         ? String(body.consent_skip_roles_json)
         : '["Server","Domain Controller"]';
 
+    const isActivePost =
+      tier === 'global' || tier === 'quicksupport'
+        ? 1
+        : body.is_active === true || body.is_active === 1
+          ? 1
+          : 0;
+
     db.prepare(`
       INSERT INTO policies (
-        id, name, tier, target_id, telemetry_interval_sec, require_remote_consent,
+        id, name, tier, target_id, is_active, telemetry_interval_sec, require_remote_consent,
         consent_timeout_sec, consent_timeout_action, consent_skip_when_locked, consent_skip_roles_json,
         auto_lock_on_disconnect, chat_archive_min_role, patch_schedule, patch_reboot_enforcement, self_healing_enabled,
         max_snooze_hours, force_reboot_after_snooze, final_countdown_sec,
@@ -327,13 +335,14 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
         tray_menu_items_json, banner_config_json, blank_screen_theme_json, companion_auto_deploy,
         overrides_json, alert_rules_json
       ) VALUES (
-        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       )
     `).run(
       id,
       body.name || 'Custom Tier Policy',
       tier,
       tier === 'global' ? null : body.target_id || null,
+      isActivePost,
       Number(body.telemetry_interval_sec ?? 30),
       body.require_remote_consent !== undefined ? (body.require_remote_consent ? 1 : 0) : 1,
       Number(body.consent_timeout_sec ?? 30),
@@ -803,6 +812,11 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
       id
     );
 
+    if (body.is_active !== undefined && existingTier !== 'global' && existingTier !== 'quicksupport') {
+      const nextActive = body.is_active === true || body.is_active === 1 ? 1 : 0;
+      db.prepare('UPDATE policies SET is_active = ? WHERE id = ?').run(nextActive, id);
+    }
+
     const defenderVal = body.defender_managed ?? body.managed_defender_enabled;
     const bitlockerVal = body.bitlocker_enforced ?? body.bitlocker_enforcement;
     if (
@@ -944,6 +958,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     copyRow.tier = nextTier;
     copyRow.target_id = nextTargetId;
     copyRow.overrides_json = overridesJson;
+    if (cols.includes('is_active')) copyRow.is_active = 0;
     if (cols.includes('created_at')) delete copyRow.created_at;
     if (cols.includes('updated_at')) delete copyRow.updated_at;
 
@@ -1386,31 +1401,38 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     if (allowedTenants !== null && allowedTenants.length === 0) {
       return [];
     }
-    const query = (request.query || {}) as { limit?: string; offset?: string };
+    const query = (request.query || {}) as { limit?: string; offset?: string; tenantId?: string };
+    const requestedTenantId = query.tenantId && query.tenantId !== 'all' ? String(query.tenantId).trim() : null;
+    if (requestedTenantId && !canUserAccessTenant(user, requestedTenantId)) {
+      return [];
+    }
     const hasPagination = query.limit !== undefined || query.offset !== undefined;
     const parsedLimit = hasPagination
       ? Math.min(2000, Math.max(1, parseInt(String(query.limit || '500'), 10) || 500))
       : null;
     const parsedOffset = hasPagination ? Math.max(0, parseInt(String(query.offset || '0'), 10) || 0) : 0;
     const limitClause = parsedLimit !== null ? ' LIMIT ? OFFSET ?' : '';
-    const rows = (allowedTenants !== null
-      ? db
-          .prepare(`
-            SELECT p.*, d.hostname, d.tenant_id
-            FROM patches p
-            JOIN devices d ON p.device_id = d.id
-            WHERE d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})
-            ORDER BY p.release_date DESC${limitClause}
-          `)
-          .all(...(parsedLimit !== null ? [...allowedTenants, parsedLimit, parsedOffset] : allowedTenants))
-      : db
-          .prepare(`
-            SELECT p.*, d.hostname, d.tenant_id
-            FROM patches p
-            JOIN devices d ON p.device_id = d.id
-            ORDER BY p.release_date DESC${limitClause}
-          `)
-          .all(...(parsedLimit !== null ? [parsedLimit, parsedOffset] : []))) as any[];
+    const where: string[] = [];
+    const params: any[] = [];
+    if (allowedTenants !== null) {
+      where.push(`d.tenant_id IN (${allowedTenants.map(() => '?').join(',')})`);
+      params.push(...allowedTenants);
+    }
+    if (requestedTenantId) {
+      where.push('d.tenant_id = ?');
+      params.push(requestedTenantId);
+    }
+    const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    if (parsedLimit !== null) params.push(parsedLimit, parsedOffset);
+    const rows = db
+      .prepare(`
+        SELECT p.*, d.hostname, d.tenant_id
+        FROM patches p
+        JOIN devices d ON p.device_id = d.id
+        ${whereSql}
+        ORDER BY p.release_date DESC${limitClause}
+      `)
+      .all(...params) as any[];
     return rows.filter((r) => canUserAccessTenant(user, r.tenant_id));
   });
 
@@ -1488,44 +1510,56 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
   });
 
   server.post('/api/patches/scan', async (request) => {
-    const body = (request.body || {}) as { deviceIds?: string[] };
+    const body = (request.body || {}) as { deviceIds?: string[]; tenantId?: string };
     const requestedIds = Array.isArray(body.deviceIds) ? body.deviceIds.filter(Boolean) : [];
-    const rawTargetDevices = (
-      requestedIds.length > 0
-        ? db
-            .prepare(
-              `SELECT id, tenant_id, hostname, os_type, status FROM devices WHERE id IN (${requestedIds.map(() => '?').join(',')}) AND COALESCE(lifecycle_state, 'active') = 'active'`
-            )
-            .all(...requestedIds)
-        : db
-            .prepare("SELECT id, tenant_id, hostname, os_type, status FROM devices WHERE COALESCE(lifecycle_state, 'active') = 'active'")
-            .all()
-    ) as any[];
+    const requestedTenantId = body.tenantId && body.tenantId !== 'all' ? String(body.tenantId).trim() : null;
+    const where: string[] = [
+      "COALESCE(lifecycle_state, 'active') = 'active'",
+      'COALESCE(companion_installed, 0) = 1'
+    ];
+    const params: any[] = [];
+    if (requestedIds.length > 0) {
+      where.push(`id IN (${requestedIds.map(() => '?').join(',')})`);
+      params.push(...requestedIds);
+    }
+    if (requestedTenantId) {
+      where.push('tenant_id = ?');
+      params.push(requestedTenantId);
+    }
+    const rawTargetDevices = db
+      .prepare(`SELECT id, tenant_id, hostname, os_type, status FROM devices WHERE ${where.join(' AND ')}`)
+      .all(...params) as any[];
     const targetDevices = rawTargetDevices.filter((d) => canUserAccessTenant(request.auth?.user, d.tenant_id));
     const blacklist = loadBlacklistEntries();
+    const actor = getActorUsername(request);
 
     let dispatchedProbes = 0;
+    let queuedOffline = 0;
     let discoveredCount = 0;
 
-    for (const d of targetDevices) {
-      if (d.status === 'online') {
-        const scanCmd =
-          d.os_type === 'windows'
-            ? `$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0"); foreach ($u in $s.Updates) { $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB" + $u.KBArticleIDs.Item(0) } else { "WU-" + $u.Identity.UpdateID.Substring(0,6) }; Write-Output "$kb|$($u.Title)|$($u.MsrcSeverity)" }`
-            : d.os_type === 'macos'
-              ? `softwareupdate -l 2>&1`
-              : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
+    const onlineDevices = targetDevices.filter((d) => d.status === 'online');
+    const offlineDevices = targetDevices.filter((d) => d.status !== 'online');
 
-        const res = await deviceExecutor.executeCommandOnNode(d.id, scanCmd, {
-          runAs: 'system',
-          shell: d.os_type === 'windows' ? 'powershell' : 'bash',
-          timeoutMs: 12_000
-        });
-        if (res.live) {
+    const CONCURRENCY = 4;
+    for (let i = 0; i < onlineDevices.length; i += CONCURRENCY) {
+      const batch = onlineDevices.slice(i, i + CONCURRENCY);
+      await Promise.all(
+        batch.map(async (d) => {
+          const scanCmd =
+            d.os_type === 'windows'
+              ? `$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0"); foreach ($u in $s.Updates) { $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB" + $u.KBArticleIDs.Item(0) } else { "WU-" + $u.Identity.UpdateID.Substring(0,6) }; Write-Output "$kb|$($u.Title)|$($u.MsrcSeverity)" }`
+              : d.os_type === 'macos'
+                ? `softwareupdate -l 2>&1`
+                : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
+
+          const res = await deviceExecutor.executeCommandOnNode(d.id, scanCmd, {
+            runAs: 'system',
+            shell: d.os_type === 'windows' ? 'powershell' : 'bash',
+            timeoutMs: 45_000
+          });
+          if (!res.live) return;
           dispatchedProbes++;
           const lines = res.output.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-          // No CVE/CVSS source exists yet, so cvss_score stays NULL instead of an invented constant;
-          // severity is the package manager's / vendor's own classification.
           const upsertDiscoveredPatch = (kbId: string, title: string, category: string, severity: string, cvss: number | null = null) => {
             if (!kbId || kbId.startsWith('-')) return;
             const existing = db.prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1').get(d.id, kbId);
@@ -1554,7 +1588,7 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                 }
               }
             }
-            continue;
+            return;
           }
 
           for (const line of lines) {
@@ -1563,8 +1597,6 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
                 const raw = line.startsWith('APT|') ? line.slice(4).trim() : line;
                 const pkgName = raw.split('/')[0].trim();
                 const verPart = raw.split(/\s+/)[1] || 'latest';
-                // Only the suite list ("noble-updates,noble-security") says whether the
-                // candidate comes from a security pocket; don't match package names.
                 const suites = (raw.split(/\s+/)[0].split('/')[1] || '').toLowerCase();
                 const isSec = suites.split(',').some((suite) => /(^|-)security$/.test(suite.trim()));
                 if (!pkgName || pkgName === 'Listing...') continue;
@@ -1598,8 +1630,32 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
               );
             }
           }
-        }
-      }
+        })
+      );
+    }
+
+    for (const d of offlineDevices) {
+      const existingQueued = db
+        .prepare("SELECT id FROM agent_tasks WHERE device_id = ? AND task_type = 'patch_scan' AND status IN ('queued', 'dispatched') LIMIT 1")
+        .get(d.id);
+      if (existingQueued) continue;
+      const scanCmd =
+        d.os_type === 'windows'
+          ? `$s = (New-Object -ComObject Microsoft.Update.Session).CreateUpdateSearcher().Search("IsInstalled=0"); foreach ($u in $s.Updates) { $kb = if ($u.KBArticleIDs.Count -gt 0) { "KB" + $u.KBArticleIDs.Item(0) } else { "WU-" + $u.Identity.UpdateID.Substring(0,6) }; Write-Output "$kb|$($u.Title)|$($u.MsrcSeverity)" }`
+          : d.os_type === 'macos'
+            ? `softwareupdate -l 2>&1`
+            : `if command -v apt >/dev/null 2>&1; then apt list --upgradable 2>/dev/null | tail -n +2 | head -n 40 | awk '{print "APT|" $0}'; elif command -v dnf >/dev/null 2>&1; then dnf check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v yum >/dev/null 2>&1; then yum check-update -q 2>/dev/null | head -n 40 | awk 'NF>=2{print "RPM|" $0}'; elif command -v pacman >/dev/null 2>&1; then pacman -Qu 2>/dev/null | head -n 40 | awk '{print "PAC|" $0}'; fi`;
+      db.prepare(`
+        INSERT INTO agent_tasks (id, device_id, tenant_id, task_type, payload_json, created_by, status)
+        VALUES (?, ?, ?, 'patch_scan', ?, ?, 'queued')
+      `).run(
+        `task-${crypto.randomUUID().slice(0, 8)}`,
+        d.id,
+        d.tenant_id || null,
+        JSON.stringify({ name: 'OS Patch Scan', cmd: scanCmd, shell: d.os_type === 'windows' ? 'powershell' : 'bash' }),
+        actor
+      );
+      queuedOffline++;
     }
 
     db.prepare(`
@@ -1612,15 +1668,20 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     );
 
     const visiblePatches = (
-      db
-        .prepare('SELECT p.*, d.hostname, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id ORDER BY p.release_date DESC')
-        .all() as any[]
+      requestedTenantId
+        ? (db
+            .prepare('SELECT p.*, d.hostname, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id WHERE d.tenant_id = ? ORDER BY p.release_date DESC')
+            .all(requestedTenantId) as any[])
+        : (db
+            .prepare('SELECT p.*, d.hostname, d.tenant_id FROM patches p JOIN devices d ON p.device_id = d.id ORDER BY p.release_date DESC')
+            .all() as any[])
     ).filter((p) => canUserAccessTenant(request.auth?.user, p.tenant_id));
 
     return {
       success: true,
       scannedDevices: targetDevices.length,
       dispatchedProbes,
+      queuedOffline,
       discoveredCount,
       patches: visiblePatches
     };

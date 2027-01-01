@@ -87,16 +87,29 @@ export async function evaluatePolicyConditions(): Promise<{
   return requestJson('/policies/evaluate-conditions', { method: 'POST' });
 }
 
-export async function fetchPatches(): Promise<Patch[]> {
-  return requestJson<Patch[]>('/patches');
+export async function fetchPatches(tenantId?: string): Promise<Patch[]> {
+  const qs = tenantId && tenantId !== 'all' ? `?tenantId=${encodeURIComponent(tenantId)}` : '';
+  return requestJson<Patch[]>(`/patches${qs}`);
 }
 
 export async function scanPatches(
-  deviceIds?: string[]
-): Promise<{ success: boolean; patches: Patch[]; error?: string }> {
+  deviceIds?: string[],
+  tenantId?: string
+): Promise<{
+  success: boolean;
+  scannedDevices?: number;
+  dispatchedProbes?: number;
+  queuedOffline?: number;
+  discoveredCount?: number;
+  patches: Patch[];
+  error?: string;
+}> {
   return requestJson('/patches/scan', {
     method: 'POST',
-    body: JSON.stringify(deviceIds ? { deviceIds } : {}),
+    body: JSON.stringify({
+      ...(deviceIds && deviceIds.length > 0 ? { deviceIds } : {}),
+      ...(tenantId && tenantId !== 'all' ? { tenantId } : {})
+    }),
     returnErrorPayload: true
   });
 }
@@ -622,11 +635,15 @@ export async function rollbackScriptVersion(
 }
 
 export async function triggerThirdPartyAutoPatch(
-  deviceId?: string
+  deviceId?: string,
+  tenantId?: string
 ): Promise<{ success: boolean; processed: number; blacklistedExcluded: number; results: Array<{ deviceId: string; hostname: string; ok: boolean; output: string }>; error?: string }> {
   return requestJson('/patches/third-party-auto', {
     method: 'POST',
-    body: JSON.stringify(deviceId ? { deviceId } : {}),
+    body: JSON.stringify({
+      ...(deviceId ? { deviceId } : {}),
+      ...(tenantId && tenantId !== 'all' ? { tenantId } : {})
+    }),
     returnErrorPayload: true
   });
 }

@@ -34,6 +34,7 @@ import {
   hasUserPermission
 } from '../../services/auth/index.js';
 import { constantTimeEquals, getVerifiedNonMfaUser } from './middleware.js';
+import { systemUpdaterService } from '../../services/updater/index.js';
 
 export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
   // ============================================================================
@@ -46,7 +47,8 @@ export function registerHealthAndEnrollRoutes(server: FastifyInstance): void {
         status: 'ok',
         version: APP_VERSION,
         schemaVersion: APP_SCHEMA_VERSION,
-        uptime: Math.floor(process.uptime())
+        uptime: Math.floor(process.uptime()),
+        maintenanceActive: systemUpdaterService.isOperationInProgress()
       };
     } catch {
       return reply.status(503).send({

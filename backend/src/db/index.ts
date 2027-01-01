@@ -2328,6 +2328,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('chat_messages', 'attachment_kind TEXT');
 
   safeAddColumn('policies', "chat_archive_min_role TEXT NOT NULL DEFAULT 'technician'");
+  safeAddColumn('policies', 'is_active INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('users', "preferences_json TEXT NOT NULL DEFAULT '{}'");
 
   db.exec(`

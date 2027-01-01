@@ -84,7 +84,6 @@ const UpdatesBackupsTab = React.lazy(() => import('./settings/UpdatesBackupsTab.
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   onUpdated,
-  onOpenWizard,
   tenants: propTenants,
   activeSection: controlledSection,
   onSelectSection
@@ -609,9 +608,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             Organize users, built-in &amp; custom roles, white-labeling, remote engine links, code signing, SSO, and backups
           </span>
         </div>
-        <button type="button" className="btn-glass btn-primary" onClick={onOpenWizard}>
-          Launch Setup Wizard
-        </button>
       </div>
 
       {/* Section Navigation Pills */}

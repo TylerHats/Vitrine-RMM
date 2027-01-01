@@ -55,6 +55,21 @@ export interface ReleaseInfo {
   releaseNotes: string;
 }
 
+export interface SystemUpdateProgress {
+  active: boolean;
+  operation: 'update' | 'rollback' | null;
+  phase: string;
+  label: string;
+  percent: number;
+  startedAt: string | null;
+  updatedAt: string | null;
+  targetVersion: string | null;
+  actor: string | null;
+  restarting: boolean;
+  logs: string[];
+  error: string | null;
+}
+
 const RAW_GITHUB_REPO = String(process.env.VITRINE_GITHUB_REPO || 'TylerHats/Vitrine-RMM').trim();
 const GITHUB_REPO =
   /^[a-zA-Z0-9_.-]+\/[a-zA-Z0-9_.-]+$/.test(RAW_GITHUB_REPO) && !RAW_GITHUB_REPO.includes('..')
@@ -158,6 +173,53 @@ export class SystemUpdaterService {
   private upstreamSource: 'github_live' | 'local_git' = 'local_git';
   private operationInProgress = false;
   private memoizedStatus: { fingerprint: string; expiresAt: number; value: any } | null = null;
+  private currentProgress: SystemUpdateProgress = {
+    active: false,
+    operation: null,
+    phase: 'idle',
+    label: '',
+    percent: 0,
+    startedAt: null,
+    updatedAt: null,
+    targetVersion: null,
+    actor: null,
+    restarting: false,
+    logs: [],
+    error: null
+  };
+
+  public isOperationInProgress(): boolean {
+    return this.operationInProgress || this.currentProgress.restarting;
+  }
+
+  public getOperationProgress(includeAdminDetails = false): SystemUpdateProgress {
+    const snap = { ...this.currentProgress };
+    if (!includeAdminDetails) {
+      return {
+        ...snap,
+        actor: null,
+        logs: [],
+        error: snap.error ? 'An error occurred during the maintenance operation.' : null
+      };
+    }
+    return {
+      ...snap,
+      logs: [...snap.logs]
+    };
+  }
+
+  private setProgress(patch: Partial<SystemUpdateProgress>, logLine?: string): void {
+    const nowIso = new Date().toISOString();
+    const nextLogs = logLine
+      ? [...this.currentProgress.logs, `[${nowIso.slice(11, 19)}] ${logLine}`].slice(-40)
+      : this.currentProgress.logs;
+    this.currentProgress = {
+      ...this.currentProgress,
+      ...patch,
+      updatedAt: nowIso,
+      logs: nextLogs
+    };
+  }
 
   public invalidateStatusCache(): void {
     this.memoizedStatus = null;
@@ -908,10 +970,14 @@ export class SystemUpdaterService {
     };
   }
 
-  private async installAndBuildPackages(repoRoot: string): Promise<void> {
+  private async installAndBuildPackages(
+    repoRoot: string,
+    onPackagePhase?: (pkg: 'frontend' | 'backend', step: 'install' | 'build') => void
+  ): Promise<void> {
     const npmBin = process.platform === 'win32' ? 'npm.cmd' : 'npm';
     const buildEnv = { ...process.env, NODE_ENV: 'development' };
-    for (const pkgDir of ['frontend', 'backend']) {
+    for (const pkgDir of ['frontend', 'backend'] as const) {
+      onPackagePhase?.(pkgDir, 'install');
       const hasLockfile = fs.existsSync(path.join(repoRoot, pkgDir, 'package-lock.json'));
       const installArgs = hasLockfile
         ? ['ci', '--include=dev', '--no-audit', '--no-fund', '--prefix', pkgDir]
@@ -921,6 +987,7 @@ export class SystemUpdaterService {
         env: buildEnv,
         timeout: 180000
       });
+      onPackagePhase?.(pkgDir, 'build');
       await execFileAsync(npmBin, ['run', 'build', '--prefix', pkgDir], {
         cwd: repoRoot,
         env: buildEnv,
@@ -1015,8 +1082,23 @@ export class SystemUpdaterService {
       throw new Error('Another system update or rollback operation is already in progress.');
     }
     this.operationInProgress = true;
+    const rbActor = options?.actorUsername || 'admin';
+    this.currentProgress = {
+      active: true,
+      operation: 'rollback',
+      phase: 'preflight',
+      label: 'Preparing server rollback...',
+      percent: 10,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      targetVersion: options?.targetCommit || null,
+      actor: rbActor,
+      restarting: false,
+      logs: [`[${new Date().toISOString().slice(11, 19)}] Starting rollback initiated by ${rbActor}`],
+      error: null
+    };
     try {
-      const actor = options?.actorUsername || 'admin';
+      const actor = rbActor;
       const deploymentMode: 'docker' | 'bare_metal' = isRunningInDocker() ? 'docker' : 'bare_metal';
       if (deploymentMode === 'docker') {
         throw new Error('Containerized deployments must roll back by pulling the desired image tag (`docker compose up -d`).');
@@ -1079,11 +1161,19 @@ export class SystemUpdaterService {
           timeout: 10000
         });
         if (resolvedCommit !== preRollbackSha || dirtyRaw.trim().length > 0) {
+          this.setProgress(
+            { phase: 'git_reset', label: `Resetting repository to ${resolvedCommit.slice(0, 7)}...`, percent: 28 },
+            `Resetting working tree to commit ${resolvedCommit.slice(0, 7)}`
+          );
           await execFileAsync('git', ['reset', '--hard', resolvedCommit], {
             cwd: repoRoot,
             timeout: 30000
           });
-          await this.installAndBuildPackages(repoRoot);
+          await this.installAndBuildPackages(repoRoot, (pkg, step) => {
+            const pct = pkg === 'frontend' ? (step === 'install' ? 42 : 55) : step === 'install' ? 66 : 78;
+            const msg = `${step === 'install' ? 'Installing dependencies for' : 'Building'} ${pkg}...`;
+            this.setProgress({ phase: `${step}_${pkg}`, label: msg, percent: pct }, msg);
+          });
           codeRolledBack = true;
         }
       }
@@ -1154,6 +1244,10 @@ export class SystemUpdaterService {
       );
       this.removeWatchdogFiles();
       if (restartScheduled) {
+        this.setProgress(
+          { active: true, restarting: true, phase: 'restarting', label: 'Restarting Vitrine Control Plane...', percent: 98 },
+          'Rollback complete; restarting service to load rolled-back version'
+        );
         setTimeout(() => {
           try {
             process.kill(process.pid, 'SIGTERM');
@@ -1161,6 +1255,11 @@ export class SystemUpdaterService {
             process.exit(0);
           }
         }, 1500).unref();
+      } else {
+        this.setProgress(
+          { active: false, restarting: false, phase: 'completed', label: 'Rollback completed', percent: 100 },
+          'Rollback completed cleanly'
+        );
       }
 
       let latestStatus: any = null;
@@ -1176,6 +1275,12 @@ export class SystemUpdaterService {
         restartScheduled,
         status: latestStatus
       };
+    } catch (rbErr: any) {
+      this.setProgress(
+        { active: false, restarting: false, phase: 'failed', label: 'Rollback failed', error: rbErr?.message || 'Rollback failed' },
+        `Rollback failed: ${rbErr?.message || 'Unknown error'}`
+      );
+      throw rbErr;
     } finally {
       this.operationInProgress = false;
     }
@@ -1186,6 +1291,21 @@ export class SystemUpdaterService {
       throw new Error('Another system update or rollback operation is already in progress.');
     }
     this.operationInProgress = true;
+    const updActor = options?.actorUsername || 'admin';
+    this.currentProgress = {
+      active: true,
+      operation: 'update',
+      phase: 'preflight',
+      label: 'Checking upstream release catalog & repository state...',
+      percent: 5,
+      startedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      targetVersion: null,
+      actor: updActor,
+      restarting: false,
+      logs: [`[${new Date().toISOString().slice(11, 19)}] Update requested by ${updActor}`],
+      error: null
+    };
     try {
       await this.refreshUpstreamCatalog(true);
       const status = this.getStatus();
@@ -1209,6 +1329,10 @@ export class SystemUpdaterService {
       if (status.deploymentMode === 'docker') {
         let preUpdateBackupId: string | null = null;
         if (settings.update_auto_backup) {
+          this.setProgress(
+            { phase: 'backup', label: 'Creating pre-update backup snapshot...', percent: 25, targetVersion },
+            'Creating encrypted pre-update backup snapshot (Docker mode)'
+          );
           const bak = await backupService.createBackupAsync({
             triggerType: 'pre-update',
             notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
@@ -1216,6 +1340,10 @@ export class SystemUpdaterService {
           preUpdateBackupId = bak.id;
         }
         runDatabaseMigrations();
+        this.setProgress(
+          { active: false, phase: 'completed', label: 'Pre-upgrade backup ready (pull container image to finish)', percent: 100, targetVersion },
+          'Docker deployment detected; backup saved cleanly'
+        );
         const dockerCmd =
           status.channel === 'alpha' && !status.dockerImageRef
             ? 'docker compose build && docker compose up -d'
@@ -1245,6 +1373,7 @@ export class SystemUpdaterService {
       if (gitSelfPullDisabled) {
         const msg =
           'Self-update via in-app git pull is disabled (VITRINE_DISABLE_GIT_SELF_PULL=true). Run `./install.sh` from the host shell to upgrade.';
+        this.setProgress({ active: false, phase: 'failed', label: 'Self-update disabled', error: msg }, msg);
         return {
           success: false,
           rolledBack: false,
@@ -1260,6 +1389,7 @@ export class SystemUpdaterService {
       if (!repoRoot) {
         const msg =
           'Source repository was not found on disk. Self-update requires a git installation or running `./install.sh` on the host.';
+        this.setProgress({ active: false, phase: 'failed', label: 'Repository unavailable', error: msg }, msg);
         return {
           success: false,
           rolledBack: false,
@@ -1273,6 +1403,10 @@ export class SystemUpdaterService {
 
       const writeCheck = this.checkRepoWritable(repoRoot);
       if (!writeCheck.writable) {
+        this.setProgress(
+          { active: false, phase: 'failed', label: 'Installation directory is read-only', error: writeCheck.reason || 'Read-only filesystem' },
+          writeCheck.reason || 'Read-only filesystem'
+        );
         return {
           success: false,
           rolledBack: false,
@@ -1334,6 +1468,10 @@ export class SystemUpdaterService {
         let preUpdateBackupSha256: string | null = null;
         let preUpdateBackupPassphraseEnc: string | null = settings.backup_encryption_passphrase || null;
         if (settings.update_auto_backup) {
+          this.setProgress(
+            { phase: 'backup', label: 'Creating pre-update encrypted backup...', percent: 15, targetVersion },
+            `Creating pre-update backup before ${fromVersion} -> ${targetVersion}`
+          );
           const bak = await backupService.createBackupAsync({
             triggerType: 'pre-update',
             notes: `Automatic pre-update snapshot before upgrading ${fromVersion} (${fromCommit}) -> ${targetVersion} (${recordedCommit})`
@@ -1352,6 +1490,10 @@ export class SystemUpdaterService {
           } catch {}
         }
 
+        this.setProgress(
+          { phase: 'git_fetch', label: `Fetching ${targetVersion} from GitHub...`, percent: 28, targetVersion },
+          `Fetching tags & commits from origin (${rawRef})`
+        );
         await execFileAsync('git', ['fetch', '--tags', '--force', 'origin'], {
           cwd: repoRoot,
           timeout: 60000
@@ -1410,9 +1552,17 @@ export class SystemUpdaterService {
         gitUpdated = postHeadSha !== preHeadSha;
         if (gitUpdated || explicitGitSelfPull) {
           buildStarted = true;
-          await this.installAndBuildPackages(repoRoot);
+          await this.installAndBuildPackages(repoRoot, (pkg, step) => {
+            const pct = pkg === 'frontend' ? (step === 'install' ? 42 : 55) : step === 'install' ? 66 : 78;
+            const msg = `${step === 'install' ? 'Installing dependencies for' : 'Building'} ${pkg}...`;
+            this.setProgress({ phase: `${step}_${pkg}`, label: msg, percent: pct }, msg);
+          });
         }
 
+        this.setProgress(
+          { phase: 'signing', label: 'Verifying code signing & re-signing Windows templates...', percent: 86 },
+          'Refreshing OTA caches and re-signing Windows PE templates'
+        );
         codeSigningService.clearSignedTemplateCache();
         clearOtaPlatformCache();
         invalidateOtaShaCache();
@@ -1432,6 +1582,10 @@ export class SystemUpdaterService {
         const restartRequired = Boolean(gitUpdated && !restartScheduled);
 
         dbChanged = true;
+        this.setProgress(
+          { phase: 'migrations', label: 'Recording update metadata & running migrations...', percent: 93 },
+          `Recording installed version ${targetVersion} (${recordedCommit})`
+        );
         // When restarting under systemd with newly built code, let the freshly booted process execute new schema migrations
         if (!restartScheduled && !restartRequired) {
           runDatabaseMigrations();
@@ -1473,6 +1627,10 @@ export class SystemUpdaterService {
 
         let agentRolloutSummary: { queuedCount: number; liveDispatchedCount: number } | null = null;
         if (restartScheduled) {
+          this.setProgress(
+            { active: true, restarting: true, phase: 'restarting', label: 'Restarting Vitrine Control Plane...', percent: 98 },
+            'Boot watchdog armed; restarting service cleanly'
+          );
           try {
             this.removeWatchdogFiles();
             fs.writeFileSync(
@@ -1515,6 +1673,13 @@ export class SystemUpdaterService {
             queuedCount: rollout.queuedCount,
             liveDispatchedCount: rollout.liveDispatchedCount
           };
+        }
+
+        if (!restartScheduled) {
+          this.setProgress(
+            { active: false, restarting: false, phase: 'completed', label: 'Update completed successfully', percent: 100 },
+            `Update finished cleanly (${fromVersion} -> ${targetVersion})`
+          );
         }
 
         return {
@@ -1561,6 +1726,10 @@ export class SystemUpdaterService {
         let dbRolledBack = !needsDbRollback;
 
         if (settings.update_auto_rollback && (needsGitRollback || needsDbRollback)) {
+          this.setProgress(
+            { phase: 'rolling_back', label: 'Update failed — restoring previous version & backup...', percent: 50, error: errorTrace },
+            `Update failed (${errorTrace}); starting automatic rollback`
+          );
           if (needsGitRollback && preHeadSha) {
             try {
               if (preSymRef === 'refs/heads/main') {
@@ -1636,9 +1805,18 @@ export class SystemUpdaterService {
         );
 
         if (restartScheduled) {
+          this.setProgress(
+            { active: true, restarting: true, phase: 'restarting', label: 'Restarting into rolled-back version...', percent: 98 },
+            'Automatic rollback complete; restarting service'
+          );
           setTimeout(() => {
             process.exit(0);
           }, 1500).unref();
+        } else {
+          this.setProgress(
+            { active: false, restarting: false, phase: 'failed', label: rolledBack ? 'Update failed (rolled back)' : 'Update failed', error: errorTrace },
+            rolledBack ? 'Automatic rollback completed' : `Update failed: ${errorTrace}`
+          );
         }
 
         return {

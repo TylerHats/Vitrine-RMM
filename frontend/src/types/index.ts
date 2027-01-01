@@ -131,6 +131,7 @@ export interface Site {
   tenant_id: string;
   name: string;
   subnet: string;
+  device_count?: number;
 }
 
 export interface ConditionAlertRule {
@@ -211,6 +212,7 @@ export interface Policy {
   name: string;
   tier: 'global' | 'quicksupport' | 'client' | 'site' | 'role' | 'device';
   target_id: string | null;
+  is_active?: number | boolean;
   telemetry_interval_sec?: number;
   require_remote_consent?: number | boolean;
   consent_timeout_sec?: number;

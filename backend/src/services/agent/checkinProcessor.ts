@@ -15,6 +15,7 @@ import { enqueueDeviceVulnerabilityCheck } from '../vulnerability/osv.js';
 import { ingestScriptCustomFieldsFromOutput } from '../automation/customFields.js';
 import { ingestCisAuditTaskResult } from '../compliance/cisBenchmarks.js';
 import { handleJitTaskCompletion } from '../compliance/jitElevation.js';
+import { ingestShadowItLiveProbeOutput } from '../shadowIt/index.js';
 import {
   clearOtaPlatformCache,
   compareSemver,
@@ -1602,6 +1603,60 @@ export function processAgentTaskResult(task: any, body: AgentTaskResultPayload) 
   if ((task.task_type === 'jit_elevate' || task.task_type === 'jit_revoke') && task.device_id) {
     try {
       handleJitTaskCompletion(task, finalStatus, stdout, stderr);
+    } catch {}
+  }
+
+  if (task.task_type === 'shadow_it_scan' && task.device_id && finalStatus === 'completed' && stdout) {
+    try {
+      const devRow = db.prepare('SELECT id, tenant_id FROM devices WHERE id = ?').get(task.device_id) as
+        | { id: string; tenant_id?: string | null }
+        | undefined;
+      if (devRow) ingestShadowItLiveProbeOutput(devRow, stdout);
+    } catch {}
+  }
+
+  if (task.task_type === 'patch_scan' && task.device_id && finalStatus === 'completed' && stdout) {
+    try {
+      const devRow = db.prepare('SELECT id, tenant_id, os_type FROM devices WHERE id = ?').get(task.device_id) as
+        | { id: string; tenant_id?: string | null; os_type?: string | null }
+        | undefined;
+      if (devRow) {
+        const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+        for (let idx = 0; idx < lines.length; idx++) {
+          const line = lines[idx];
+          let kbId = '';
+          let title = '';
+          let category = 'Security Update';
+          let severity = 'Unclassified';
+          if (devRow.os_type === 'windows' && line.includes('|')) {
+            const [kb, t, sev] = line.split('|');
+            if (!kb || !t) continue;
+            kbId = kb.trim();
+            title = t.trim();
+            severity = sev?.trim() || 'Unclassified';
+          } else if (devRow.os_type === 'macos' && line.startsWith('* Label:')) {
+            kbId = line.slice('* Label:'.length).trim();
+            title = kbId;
+            category = 'macOS Software Update';
+            severity = /Recommended:\s*YES/i.test(lines[idx + 1] || '') ? 'Recommended' : 'Optional';
+          } else if (devRow.os_type === 'linux' && (line.startsWith('APT|') || line.startsWith('RPM|') || line.startsWith('PAC|'))) {
+            const raw = line.slice(4).trim();
+            kbId = raw.split(/[\/\s]/)[0].trim();
+            title = `${kbId} -> ${raw.split(/\s+/)[1] || 'latest'}`;
+            category = line.startsWith('RPM|') ? 'RPM Package Upgrade' : 'Package Upgrade';
+          } else {
+            continue;
+          }
+          if (!kbId || kbId.startsWith('-')) continue;
+          const existing = db.prepare('SELECT id FROM patches WHERE device_id = ? AND kb_id = ? LIMIT 1').get(devRow.id, kbId);
+          if (!existing) {
+            db.prepare(`
+              INSERT INTO patches (id, device_id, kb_id, title, category, severity, cvss_score, status, release_date)
+              VALUES (?, ?, ?, ?, ?, ?, NULL, 'Pending', date('now'))
+            `).run(`pat-${crypto.randomUUID().slice(0, 8)}`, devRow.id, kbId, title, category, severity);
+          }
+        }
+      }
     } catch {}
   }
 

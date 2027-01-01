@@ -122,7 +122,6 @@ export interface AmtDraftState {
 export interface SettingsViewProps {
   settings: Settings;
   onUpdated: (s: Settings) => void;
-  onOpenWizard: () => void;
   tenants?: Tenant[];
   activeSection?: SettingsSectionId;
   onSelectSection?: (section: SettingsSectionId) => void;

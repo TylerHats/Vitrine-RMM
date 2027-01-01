@@ -179,6 +179,14 @@ export async function requestJson<T>(
       window.dispatchEvent(new CustomEvent('vitrine:mfa-required', { detail: parsedObj }));
     }
 
+    if (res.status === 503 && parsedObj?.maintenance === true) {
+      window.dispatchEvent(
+        new CustomEvent('vitrine:maintenance', {
+          detail: parsedObj.updateProgress || { active: true }
+        })
+      );
+    }
+
     if (returnErrorPayload) {
       return {
         success: false,

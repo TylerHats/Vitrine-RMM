@@ -525,6 +525,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
   const [newPolicyTrayEnabled, setNewPolicyTrayEnabled] = useState(true);
   const [newPolicyAutoDeployCompanion, setNewPolicyAutoDeployCompanion] = useState(true);
   const [newPolicyTrayBrandName, setNewPolicyTrayBrandName] = useState('');
+  const [newPolicyIsActive, setNewPolicyIsActive] = useState(false);
 
   const allSites = tenants.flatMap((t) => t.sites || []);
   const effectiveNewPolicyTargetId =
@@ -591,7 +592,8 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         patch_schedule: newPolicyPatchSchedule,
         tray_enabled: newPolicyTrayEnabled ? 1 : 0,
         companion_auto_deploy: newPolicyAutoDeployCompanion ? 1 : 0,
-        tray_brand_name: newPolicyTrayBrandName.trim() || undefined
+        tray_brand_name: newPolicyTrayBrandName.trim() || undefined,
+        is_active: newPolicyIsActive ? 1 : 0
       });
       if (res.mfaRequired) {
         setMfaRetryAction('create');
@@ -603,6 +605,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
         setShowCreateModal(false);
         setNewPolicyName('');
         setNewPolicyTrayBrandName('');
+        setNewPolicyIsActive(false);
       } else {
         setCreatePolicyError(res.error || 'Failed to create policy.');
       }
@@ -1118,19 +1121,51 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   const ovTelemetry = isBase || ovSetRow.has('telemetry_interval_sec');
                   const ovSnooze = isBase || ovSetRow.has('max_snooze_hours');
                   const ovForceReboot = isBase || ovSetRow.has('force_reboot_after_snooze') || ovSetRow.has('final_countdown_sec');
+                  const isPolicyActive = isBase || Number(p.is_active ?? 1) !== 0;
                   return (
-                  <tr key={p.id}>
+                  <tr key={p.id} style={{ opacity: isPolicyActive ? 1 : 0.72 }}>
                     <td>
-                      <span
-                        className="status-pill status-online"
-                        style={{
-                          fontSize: '0.7rem',
-                          background: p.tier === 'quicksupport' ? 'rgba(16, 185, 129, 0.16)' : undefined,
-                          color: p.tier === 'quicksupport' ? 'var(--accent-success)' : undefined
-                        }}
-                      >
-                        {formatPolicyTier(p.tier)}
-                      </span>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '0.25rem', alignItems: 'flex-start' }}>
+                        <span
+                          className="status-pill status-online"
+                          style={{
+                            fontSize: '0.7rem',
+                            background: p.tier === 'quicksupport' ? 'rgba(16, 185, 129, 0.16)' : undefined,
+                            color: p.tier === 'quicksupport' ? 'var(--accent-success)' : undefined
+                          }}
+                        >
+                          {formatPolicyTier(p.tier)}
+                        </span>
+                        {!isBase && (
+                          <button
+                            type="button"
+                            disabled={!canWritePolicies}
+                            title={isPolicyActive ? 'Click to deactivate policy (save as Draft)' : 'Click to activate policy'}
+                            onClick={async () => {
+                              const nextActive = isPolicyActive ? 0 : 1;
+                              try {
+                                const res = await updatePolicy(p.id, { is_active: nextActive });
+                                if (res.success !== false) {
+                                  loadPolicies();
+                                  loadEffective();
+                                  setListNotice({
+                                    text: `Policy "${p.name}" ${nextActive ? 'activated' : 'paused as Draft'}.`,
+                                    isError: false
+                                  });
+                                } else {
+                                  setListNotice({ text: res.error || 'Failed to update policy status.', isError: true });
+                                }
+                              } catch (err: unknown) {
+                                setListNotice({ text: err instanceof Error ? err.message : 'Failed to update policy status.', isError: true });
+                              }
+                            }}
+                            className={`status-pill ${isPolicyActive ? 'status-online' : 'status-offline'}`}
+                            style={{ fontSize: '0.62rem', padding: '0.06rem 0.42rem', cursor: canWritePolicies ? 'pointer' : 'default', border: 'none' }}
+                          >
+                            {isPolicyActive ? 'Active' : 'Draft (Off)'}
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td>
                       <div><strong>{p.name}</strong></div>
@@ -1613,6 +1648,14 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                     onChange={(e) => setNewPolicyTrayBrandName(e.target.value)}
                   />
                 </div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.45rem', fontSize: '0.78rem', cursor: 'pointer', marginTop: '0.15rem', color: newPolicyIsActive ? 'var(--accent-success)' : 'var(--text-muted)' }}>
+                  <input
+                    type="checkbox"
+                    checked={newPolicyIsActive}
+                    onChange={(e) => setNewPolicyIsActive(e.target.checked)}
+                  />
+                  <span>Activate policy immediately (leave unchecked to save as Draft)</span>
+                </label>
               </div>
 
               {createPolicyError && (
@@ -1785,11 +1828,16 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   <div style={{ background: 'rgba(148, 163, 184, 0.06)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '0.85rem 1rem', display: 'flex', flexDirection: 'column', gap: '0.55rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.4rem' }}>
                       <span style={{ fontSize: '0.82rem', fontWeight: 700, color: 'var(--text-main)' }}>
-                        Section Overrides (Unchecked sections climb parent chain)
+                        Section Overrides (Only checked sections appear below; unchecked climb parent chain)
                       </span>
-                      <span style={{ fontSize: '0.71rem', color: 'var(--text-dim)' }}>
-                        Device → Role → Site → Client → Global
-                      </span>
+                      <label style={{ display: 'inline-flex', alignItems: 'center', gap: '0.4rem', fontSize: '0.76rem', fontWeight: 600, cursor: 'pointer', color: Number(editingPolicy.is_active ?? 1) !== 0 ? 'var(--accent-success)' : 'var(--accent-warning)' }}>
+                        <input
+                          type="checkbox"
+                          checked={Number(editingPolicy.is_active ?? 1) !== 0}
+                          onChange={(e) => setEditingPolicy({ ...editingPolicy, is_active: e.target.checked ? 1 : 0 })}
+                        />
+                        <span>{Number(editingPolicy.is_active ?? 1) !== 0 ? 'Policy Active' : 'Draft (Inactive)'}</span>
+                      </label>
                     </div>
                     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.4rem' }}>
                       {POLICY_OVERRIDE_SECTIONS.map((sec) => {
@@ -1828,9 +1876,15 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                       })}
                     </div>
                   </div>
+                  {!POLICY_OVERRIDE_SECTIONS.some((s) => enabledSections[s.id]) && (
+                    <div style={{ padding: '0.7rem 0.9rem', borderRadius: '8px', background: 'rgba(148, 163, 184, 0.08)', border: '1px solid var(--glass-border)', fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+                      No override sections selected. This policy will inherit all settings from its parent tier until you check one or more sections above.
+                    </div>
+                  )}
                 </>
               )}
 
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.telemetry_patch) && (
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '1rem' }}>
                 <div>
                   <label style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-dim)', display: 'block', marginBottom: '0.35rem' }}>
@@ -1858,8 +1912,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   />
                 </div>
               </div>
+              )}
 
               {/* NinjaOne Parity: Patch Deployment Rings, Managed Endpoint Security & Backup Bindings */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.patch_security_backup) && (
               <div style={{ background: 'rgba(56, 189, 248, 0.05)', border: '1px solid rgba(56, 189, 248, 0.22)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--primary)' }}>
                   Patch Ring Rollout, Endpoint Security &amp; Backup Bindings
@@ -1931,8 +1987,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </label>
                 </div>
               </div>
+              )}
 
               {/* Remote Session Privacy Consent & Auto-Lock Controls */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.remote_consent) && (
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ fontWeight: 600, fontSize: '0.9rem', color: 'var(--text-main)' }}>
                   Remote Control Privacy Consent &amp; Session Security
@@ -2245,8 +2303,11 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </div>
                 </div>
               </div>
+              )}
 
               {/* Update Reminder & Reboot Controls */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.reboot_snooze) && (
+              <>
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <Clock size={16} color="var(--primary)" />
@@ -2320,9 +2381,12 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   onChange={(e) => setEditingPolicy({ ...editingPolicy, patch_reboot_enforcement: e.target.value })}
                 />
               </div>
+              </>
+              )}
 
               {/* LAPS & Local Administrator Governance (never applies to QuickSupport, which does not touch local accounts) */}
-              {String(editingPolicy.tier || '').toLowerCase() === 'quicksupport' ? (
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.laps_offboarding) && (
+              String(editingPolicy.tier || '').toLowerCase() === 'quicksupport' ? (
                 <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', fontSize: '0.82rem', color: 'var(--text-dim)' }}>
                   QuickSupport sessions never create or change local accounts, so LAPS settings do not apply here. Set them on Global, Client, Location, or Role policies for installed agents.
                 </div>
@@ -2618,9 +2682,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </div>
                 </div>
               </div>
-              )}
+              ))}
 
               {/* Security Verification */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.mfa_secrets) && (
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <ShieldCheck size={16} color="var(--accent-success)" />
@@ -2638,8 +2703,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   <span>Require two-factor authentication to reveal Local Admin passwords, BitLocker keys, and encrypted fields</span>
                 </label>
               </div>
+              )}
 
               {/* Telemetry & Audit Retention */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.telemetry_audit) && (
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <Database size={16} color="var(--primary)" />
@@ -2685,8 +2752,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   </label>
                 </div>
               </div>
+              )}
 
               {/* Self-Healing Circuit Breaker */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.self_healing) && (
               <div style={{ background: 'var(--surface-panel)', border: '1px solid var(--glass-border)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
                   <Zap size={16} color="#a855f7" />
@@ -2720,8 +2789,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   <span>Automatically open High-Priority Support Ticket when self-healing triggers</span>
                 </label>
               </div>
+              )}
 
               {/* Companion Agent Tray Branding, Icon Override & Popup Menu Customizer */}
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.tray_branding) && (
               <div style={{ background: 'rgba(0, 242, 254, 0.04)', border: '1px solid rgba(0, 242, 254, 0.25)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                 <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
@@ -3058,9 +3129,10 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
                   })()}
                 </div>
               </div>
+              )}
 
               {/* Visual Dynamic Notice & Reboot Banner Editor */}
-              {(() => {
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.interactive_banner) && (() => {
                 const bCfg = getEditingBannerCfg(editingPolicy);
                 const snoozeText = snoozeCsvDraft ?? bCfg.snoozeIntervalsMin.join(', ');
                 const isDarkBanner = bCfg.themeMode !== 'light';
@@ -3291,7 +3363,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               })()}
 
               {/* Screen Blanking & Hold Theme Designer */}
-              {(() => {
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.interactive_banner) && (() => {
                 const isGlobalTier = editingPolicy.tier === 'global';
                 const hasCustomHoldTheme =
                   isGlobalTier ||
@@ -3528,7 +3600,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
               })()}
 
               {/* 4-Tier Condition & State Notification Routing Matrix (Web UI, Email, Direct PSA Ticket) */}
-              {editingPolicy.alert_rules && editingPolicy.alert_rules.length > 0 && (
+              {(editingPolicy.tier === 'global' || editingPolicy.tier === 'quicksupport' || enabledSections.alert_rules) && editingPolicy.alert_rules && editingPolicy.alert_rules.length > 0 && (
                 <div style={{ background: 'rgba(56, 189, 248, 0.04)', border: '1px solid rgba(56, 189, 248, 0.25)', borderRadius: '8px', padding: '1rem', display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.5rem' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '0.45rem' }}>

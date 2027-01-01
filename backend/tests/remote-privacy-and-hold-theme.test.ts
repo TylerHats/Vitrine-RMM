@@ -152,6 +152,7 @@ test('Policy Hold Theme inheritance, child un-override, video magic-byte & size 
         name: 'Hold Theme Co Policy',
         tier: 'client',
         target_id: 't-ht-1',
+        is_active: 1,
         overrides: ['blank_screen_theme_json'],
         blank_screen_theme: {
           ...globalTheme,
@@ -169,7 +170,7 @@ test('Policy Hold Theme inheritance, child un-override, video magic-byte & size 
       method: 'POST',
       url: '/api/policies',
       headers,
-      payload: { name: 'HQ Site Policy', tier: 'site', target_id: 'site-ht-1', overrides: [] }
+      payload: { name: 'HQ Site Policy', tier: 'site', target_id: 'site-ht-1', is_active: 1, overrides: [] }
     });
     assert.equal(createSitePol.statusCode, 200);
     const sitePolId = createSitePol.json().policy.id as string;
