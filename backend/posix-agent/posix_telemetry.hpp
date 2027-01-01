@@ -107,11 +107,80 @@ struct TelemetrySampler {
   std::string lastNicsJson;
 
   void warm() {
-#ifdef __linux__
+#ifdef __APPLE__
+    readMacNetRates();
+#elif defined(__linux__)
     readProcCpuPercent();
     readProcNetRates();
 #endif
   }
+
+#ifdef __APPLE__
+  std::pair<double, double> readMacNetRates() {
+    struct ifaddrs* ifas = nullptr;
+    if (::getifaddrs(&ifas) != 0 || !ifas) return {0.0, 0.0};
+    int64_t nowMs = getMonotonicMs();
+    double dt = (prevNetMonoMs > 0 && nowMs > prevNetMonoMs)
+                    ? (static_cast<double>(nowMs - prevNetMonoMs) / 1000.0)
+                    : 0.0;
+    uint64_t rx = 0, tx = 0;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> nextNicOctets;
+    std::ostringstream njs;
+    njs << "[";
+    size_t nicCount = 0;
+    for (struct ifaddrs* ifa = ifas; ifa; ifa = ifa->ifa_next) {
+      if (!ifa->ifa_name || !ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_LINK) continue;
+      std::string iface = ifa->ifa_name;
+      if (iface == "lo0" || iface.empty()) continue;
+      auto* sdl = reinterpret_cast<struct sockaddr_dl*>(ifa->ifa_addr);
+      char macBuf[32] = "";
+      if (sdl->sdl_alen == 6) {
+        const unsigned char* m = reinterpret_cast<const unsigned char*>(LLADDR(sdl));
+        std::snprintf(macBuf, sizeof(macBuf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                      m[0], m[1], m[2], m[3], m[4], m[5]);
+      }
+      auto* ifd = reinterpret_cast<struct if_data*>(ifa->ifa_data);
+      if (!ifd) continue;
+      bool connected = (ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING);
+      uint64_t c0 = static_cast<uint64_t>(ifd->ifi_ibytes);
+      uint64_t c8 = static_cast<uint64_t>(ifd->ifi_obytes);
+      double nRx = 0.0, nTx = 0.0;
+      if (connected) {
+        rx += c0;
+        tx += c8;
+        auto it = prevNicOctets.find(iface);
+        if (it != prevNicOctets.end() && dt > 0.1) {
+          if (c0 >= it->second.first) nRx = ((c0 - it->second.first) * 8.0) / (dt * 1000000.0);
+          if (c8 >= it->second.second) nTx = ((c8 - it->second.second) * 8.0) / (dt * 1000000.0);
+        }
+        nextNicOctets[iface] = {c0, c8};
+      }
+      if (nicCount < 16) {
+        if (nicCount > 0) njs << ",";
+        char rBuf[32], tBuf[32];
+        std::snprintf(rBuf, sizeof(rBuf), "%.3f", nRx);
+        std::snprintf(tBuf, sizeof(tBuf), "%.3f", nTx);
+        njs << "{\"name\":\"" << jsonEscape(iface) << "\",\"mac\":\"" << macBuf
+            << "\",\"connected\":" << (connected ? "true" : "false")
+            << ",\"rxMbps\":" << rBuf << ",\"txMbps\":" << tBuf << "}";
+        ++nicCount;
+      }
+    }
+    ::freeifaddrs(ifas);
+    njs << "]";
+    if (nicCount > 0) lastNicsJson = njs.str();
+    prevNicOctets.swap(nextNicOctets);
+    double rxMbps = 0.0, txMbps = 0.0;
+    if (dt > 0.1) {
+      if (rx >= prevNetRx) rxMbps = ((rx - prevNetRx) * 8.0) / (dt * 1000000.0);
+      if (tx >= prevNetTx) txMbps = ((tx - prevNetTx) * 8.0) / (dt * 1000000.0);
+    }
+    prevNetRx = rx;
+    prevNetTx = tx;
+    prevNetMonoMs = nowMs;
+    return {rxMbps, txMbps};
+  }
+#endif
 
 #ifdef __linux__
   int readProcCpuPercent() {
@@ -1231,6 +1300,11 @@ inline std::string collectTelemetryPayload(
     edrName = "Apple XProtect";
     edrStatus = "Built-in only";
   }
+  {
+    auto macNet = sampler.readMacNetRates();
+    netRxMbps = macNet.first;
+    netTxMbps = macNet.second;
+  }
   rebootReq = pathExists("/Library/Updates/ProductMetadata.plist") || pathExists("/var/db/.AppleUpgrade");
   if (!headlessMode) {
     loggedUser = trimStr(runSimpleCmd("stat -f %Su /dev/console 2>/dev/null"));
@@ -1347,7 +1421,7 @@ inline std::string collectTelemetryPayload(
   if (!forEnrollOnly) {
     js << "\"hostname\":\"" << jsonEscape(hostname) << "\","
        << "\"osType\":\"" << jsonEscape(osType) << "\","
-       << "\"companionVersion\":\"3.7.0-posix\","
+       << "\"companionVersion\":\"3.8.0-posix\","
        << "\"protocolVersion\":3,"
        << "\"fullInventory\":" << (includeFullInventory ? "true" : "false") << ","
        << "\"agentVariant\":\"" << jsonEscape(variantTag) << "\",";

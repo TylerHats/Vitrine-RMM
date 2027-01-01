@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vitrine RMM"
             VALUE "FileDescription", "Vitrine RMM Endpoint Installer"
-            VALUE "FileVersion", "3.7.0.0"
+            VALUE "FileVersion", "3.8.0.0"
             VALUE "InternalName", "Install-VitrineAgent.exe"
             VALUE "LegalCopyright", "GNU AGPL v3"
             VALUE "OriginalFilename", "Install-VitrineAgent.exe"
             VALUE "ProductName", "Vitrine RMM"
-            VALUE "ProductVersion", "3.7.0.0"
+            VALUE "ProductVersion", "3.8.0.0"
         END
     END
     BLOCK "VarFileInfo"

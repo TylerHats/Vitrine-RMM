@@ -238,7 +238,7 @@ ui_box() {
 }
 
 UI_PRE_VERSION="$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$PROJ_ROOT/package.json" 2>/dev/null | head -n 1)"
-ui_logo "${UI_PRE_VERSION:-3.7.0}"
+ui_logo "${UI_PRE_VERSION:-3.8.0}"
 ui_section "Checking requirements"
 
 TMP_UNIT=""
@@ -533,7 +533,7 @@ ensure_data_subdirs() {
     fi
 }
 
-APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.7.0' }" 2>/dev/null || echo "3.7.0")"
+APP_VERSION="$(node -p "try { require('./package.json').version || require('./backend/package.json').version } catch { '3.8.0' }" 2>/dev/null || echo "3.8.0")"
 
 ui_ok "Node.js $(node -v) and npm $(npm -v) found."
 

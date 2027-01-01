@@ -1475,8 +1475,7 @@ export class MeshCentralBridge {
             resolve({ ok: false, meshes: [], nodes: [], error: 'Invalid MeshCentral WebSocket protocol.' });
             return;
           }
-          parsedWs.pathname = '/control.ashx';
-          const safeWsUrl = parsedWs.toString();
+          const safeWsUrl = `${parsedWs.protocol}//${parsedWs.host}/control.ashx`;
 
           const ws = new WebSocket(safeWsUrl, {
             headers,

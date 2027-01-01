@@ -119,6 +119,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [consentError, setConsentError] = useState<string | null>(null);
   useModalScrollLock(!isStandalonePopout);
   const [autoLockOnDisconnect, setAutoLockOnDisconnect] = useState(true);
+  const intentionalCloseRef = useRef(false);
   const [hadInteractiveSession, setHadInteractiveSession] = useState<boolean>(!isGhostSession);
   const [showCloseConfirmModal, setShowCloseConfirmModal] = useState<boolean>(false);
   if (sessionMode === 'kvm' && !hadInteractiveSession) {
@@ -758,6 +759,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
 
   const executeCloseSession = useCallback(async (shouldLockOverride?: boolean) => {
     if (closingAndSaving) return;
+    intentionalCloseRef.current = true;
     setShowCloseConfirmModal(false);
     if (consentRequestId && !effectiveConsentGranted && consentOutcomeRef.current === 'pending') {
       cancelRemoteConsentRequest(device.id, consentRequestId).catch(() => {});
@@ -775,6 +777,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
           savedRecordingRef.current = true;
         } else if (stopRes && stopRes.success === false && recState.enabled) {
           saveFailed = true;
+          intentionalCloseRef.current = false;
           setRecordingSaveError('Failed to finalize server-side session recording. Retry or discard.');
         }
       }
@@ -2088,7 +2091,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       };
 
       ws.onerror = () => {
-        if (!cancelled) {
+        if (!cancelled && !intentionalCloseRef.current) {
           setNativeStreamState((prev) => {
             const base =
               prev.key === streamKey
@@ -2099,7 +2102,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
         }
       };
       ws.onclose = () => {
-        if (!cancelled && mediaWsRef.current === ws) {
+        if (!cancelled && !intentionalCloseRef.current && mediaWsRef.current === ws) {
           closeVideoDecoder();
           fpsWindowCountRef.current = 0;
           setLiveFps(0);
@@ -3731,6 +3734,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       isNativeWss &&
                       effectiveConsentGranted &&
                       frameStats.frames > 0 &&
+                      !closingAndSaving &&
                       (nativeStreamState.wsState === 'closed' || nativeStreamState.wsState === 'error')
                         ? 'blur(6px) brightness(0.62)'
                         : 'none',
@@ -4011,6 +4015,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 {isNativeWss &&
                   effectiveConsentGranted &&
                   frameStats.frames > 0 &&
+                  !closingAndSaving &&
                   (nativeStreamState.wsState === 'closed' || nativeStreamState.wsState === 'error') && (
                     <div
                       id="remote-connection-lost-overlay"

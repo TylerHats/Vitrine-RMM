@@ -669,7 +669,27 @@ function MainConsoleApp() {
   useEffect(() => {
     if (currentUser?.preferences) {
       try {
-        localStorage.setItem('vitrine_user_preferences', JSON.stringify(currentUser.preferences));
+        const raw = currentUser.preferences as unknown as Record<string, unknown>;
+        const safePrefs: Record<string, string | number | boolean> = {};
+        const allowedKeys = [
+          'remoteQuality',
+          'remoteFps',
+          'remoteCodec',
+          'remoteLockFps',
+          'remoteMaxWidth',
+          'theme',
+          'themeMode',
+          'density',
+          'defaultView',
+          'showRemoteCursor'
+        ];
+        for (const k of allowedKeys) {
+          const v = raw[k];
+          if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+            safePrefs[k] = v;
+          }
+        }
+        localStorage.setItem('vitrine_user_preferences', JSON.stringify(safePrefs));
       } catch {
         // Ignore storage errors
       }

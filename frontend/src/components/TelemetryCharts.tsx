@@ -150,14 +150,27 @@ export const TelemetryChartCard: React.FC<TelemetryChartCardProps> = ({
   const fmtVal = (v: number) => (formatValue ? formatValue(v) : `${v.toFixed(v >= 10 ? 1 : 2)}${unit}`);
 
   const pointTimestamps = points.map((p) => parseTelemetryDate(p.timestamp)?.getTime() ?? NaN);
-  const effectiveGapMs =
-    gapThresholdMs && gapThresholdMs > 0
-      ? gapThresholdMs
-      : range === '360d' || range === '180d' || range === '90d' || range === '30d'
-        ? Math.max(6 * 3600_000, spanMs / 80)
-        : range === '7d'
-          ? 30 * 60_000
-          : 15 * 60_000;
+  const pointDeltas: number[] = [];
+  for (let i = 1; i < pointTimestamps.length; i++) {
+    const d = pointTimestamps[i] - pointTimestamps[i - 1];
+    if (Number.isFinite(d) && d > 0) pointDeltas.push(d);
+  }
+  let medianStepMs = 0;
+  if (pointDeltas.length > 0) {
+    pointDeltas.sort((a, b) => a - b);
+    medianStepMs = pointDeltas[Math.floor(pointDeltas.length / 2)];
+  }
+  const fallbackGapMs =
+    range === '360d' || range === '180d' || range === '90d' || range === '30d'
+      ? Math.max(6 * 3600_000, spanMs / 80)
+      : range === '7d'
+        ? 30 * 60_000
+        : 15 * 60_000;
+  const effectiveGapMs = Math.max(
+    gapThresholdMs && gapThresholdMs > 0 ? gapThresholdMs : 0,
+    medianStepMs * 2.6,
+    fallbackGapMs
+  );
 
   const toX = (idx: number) => {
     const ts = pointTimestamps[idx];

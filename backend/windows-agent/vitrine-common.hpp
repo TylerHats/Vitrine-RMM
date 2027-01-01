@@ -906,8 +906,8 @@ inline HttpResponse httpRequest(
     return resp;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.7.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.7.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.8.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.8.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     resp.error = "WinHttpOpen failed";
     return resp;
@@ -1066,8 +1066,8 @@ inline bool httpStreamDownloadToFile(
     return false;
   }
 
-  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.7.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.7.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  HINTERNET hSession = WinHttpOpen(L"VitrineRMM-Agent/3.8.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!hSession) hSession = WinHttpOpen(L"VitrineRMM-Agent/3.8.0", WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
   if (!hSession) {
     outErr = "WinHttpOpen failed";
     return false;
@@ -1831,7 +1831,7 @@ inline void registerUninstallEntry(const std::wstring& keyName, const std::wstri
   };
   putSz(L"DisplayName", displayName);
   putSz(L"Publisher", publisher);
-  putSz(L"DisplayVersion", L"3.7.0");
+  putSz(L"DisplayVersion", L"3.8.0");
   putSz(L"UninstallString", uninstallCmd);
   putSz(L"QuietUninstallString", uninstallCmd);
   putSz(L"InstallLocation", installDir);
@@ -4751,7 +4751,110 @@ inline const CachedWinHostInfo& getCachedWinHostInfo() {
   return kCached;
 }
 
-inline std::string collectCheckinPayloadJson(const std::string& deviceId, TelemetrySampler& sampler, bool includeFullInventory = true) {
+inline bool isPublicIpv4Addr(const std::string& ip) {
+  unsigned int oct[4]{0, 0, 0, 0};
+  int part = 0;
+  int digits = 0;
+  for (size_t i = 0; i < ip.size(); ++i) {
+    char ch = ip[i];
+    if (ch >= '0' && ch <= '9') {
+      oct[part] = oct[part] * 10u + static_cast<unsigned int>(ch - '0');
+      if (oct[part] > 255u) return false;
+      if (++digits > 3) return false;
+    } else if (ch == '.') {
+      if (digits == 0 || part >= 3) return false;
+      part++;
+      digits = 0;
+    } else {
+      return false;
+    }
+  }
+  if (part != 3 || digits == 0) return false;
+  unsigned int a = oct[0], b = oct[1];
+  if (a == 0 || a == 10 || a == 127) return false;
+  if (a == 100 && b >= 64 && b <= 127) return false;
+  if (a == 169 && b == 254) return false;
+  if (a == 172 && b >= 16 && b <= 31) return false;
+  if (a == 192 && b == 168) return false;
+  if (a >= 224) return false;
+  return true;
+}
+
+inline std::string probePublicIpv4Cached(const std::string& serverUrl, bool allowSelfSigned) {
+  static std::string cachedIp;
+  static uint64_t lastProbeTick = 0;
+  uint64_t now = GetTickCount64();
+  if (lastProbeTick > 0) {
+    uint64_t ttl = cachedIp.empty() ? 60000ULL : 600000ULL;
+    if (now - lastProbeTick < ttl) return cachedIp;
+  }
+  lastProbeTick = now;
+  if (serverUrl.empty()) return cachedIp;
+  std::string base = serverUrl;
+  while (!base.empty() && base.back() == '/') base.pop_back();
+  std::string url = base + "/api/agent/my-ip";
+  std::wstring wCurl = getSystemBinaryPath(L"curl.exe");
+  if (!fileExists(wCurl)) return cachedIp;
+  std::wstring wCmd = L"\"" + wCurl + L"\" -4 -sS --max-time 4 " +
+      (allowSelfSigned ? L"-k " : L"") + L"\"" + utf8ToWide(url) + L"\"";
+  std::vector<wchar_t> cmdBuf(wCmd.begin(), wCmd.end());
+  cmdBuf.push_back(L'\0');
+  SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+  HANDLE hRead = nullptr, hWrite = nullptr;
+  if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return cachedIp;
+  SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  si.hStdOutput = hWrite;
+  si.hStdError = nullptr;
+  PROCESS_INFORMATION pi{};
+  BOOL ok = CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+  CloseHandle(hWrite);
+  std::string body;
+  if (ok) {
+    char buf[512]{};
+    DWORD nRead = 0;
+    WaitForSingleObject(pi.hProcess, 5000);
+    while (ReadFile(hRead, buf, sizeof(buf) - 1, &nRead, nullptr) && nRead > 0) {
+      buf[nRead] = '\0';
+      body += buf;
+      if (body.size() > 2048) break;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+  CloseHandle(hRead);
+  size_t pos = body.find("\"ip\"");
+  if (pos != std::string::npos) {
+    size_t col = body.find(':', pos);
+    size_t q1 = col != std::string::npos ? body.find('"', col + 1) : std::string::npos;
+    size_t q2 = q1 != std::string::npos ? body.find('"', q1 + 1) : std::string::npos;
+    if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1 + 1) {
+      std::string cand = body.substr(q1 + 1, q2 - q1 - 1);
+      if (isPublicIpv4Addr(cand)) {
+        cachedIp = cand;
+      }
+    }
+  }
+  return cachedIp;
+}
+
+inline std::string& cachedAgentServerUrl() {
+  static std::string s;
+  return s;
+}
+inline bool& cachedAgentAllowSelfSigned() {
+  static bool b = false;
+  return b;
+}
+
+inline std::string collectCheckinPayloadJson(const std::string& deviceId, TelemetrySampler& sampler, bool includeFullInventory = true, const std::string& serverUrl = "", bool allowSelfSignedTls = false) {
+  if (!serverUrl.empty()) {
+    cachedAgentServerUrl() = serverUrl;
+    cachedAgentAllowSelfSigned() = allowSelfSignedTls;
+  }
   TelemetrySample ts;
   sampler.sample(ts);
   double cpuUsage = ts.cpuUsage;
@@ -4831,8 +4934,8 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   const std::string& osVer = hostInfo.osVer;
   std::string out = "{";
   out += "\"deviceId\":\"" + jsonEscape(deviceId) + "\",";
-  out += "\"companionVersion\":\"3.7.0\",";
-  out += "\"trayVersion\":\"3.7.0\",";
+  out += "\"companionVersion\":\"3.8.0\",";
+  out += "\"trayVersion\":\"3.8.0\",";
   out += "\"protocolVersion\":3,";
   out += std::string("\"fullInventory\":") + (includeFullInventory ? "true" : "false") + ",";
   out += "\"hostname\":\"" + jsonEscape(hostInfo.hostname) + "\",";
@@ -4841,6 +4944,14 @@ inline std::string collectCheckinPayloadJson(const std::string& deviceId, Teleme
   out += "\"deviceRole\":\"" + jsonEscape(ff.inferredRole) + "\",";
   out += "\"ipAddress\":\"" + jsonEscape(primaryIp) + "\",";
   out += "\"localIp\":\"" + jsonEscape(netInfo.localIp.empty() ? primaryIp : netInfo.localIp) + "\",";
+  {
+    std::string effUrl = !serverUrl.empty() ? serverUrl : cachedAgentServerUrl();
+    bool effInsecure = !serverUrl.empty() ? allowSelfSignedTls : cachedAgentAllowSelfSigned();
+    std::string pubV4 = probePublicIpv4Cached(effUrl, effInsecure);
+    if (!pubV4.empty()) {
+      out += "\"publicIp\":\"" + jsonEscape(pubV4) + "\",";
+    }
+  }
   out += "\"macAddress\":\"" + jsonEscape(primaryMac) + "\",";
   out += "\"interfaceName\":\"" + jsonEscape(netInfo.interfaceName) + "\",";
   out += "\"gatewayIp\":\"" + jsonEscape(netInfo.gatewayIp) + "\",";

@@ -283,3 +283,35 @@ test('recordDeviceTelemetrySample and queryDeviceTelemetryHistory persist per-NI
   assert.ok(hist.knownNics.some((n) => n.name === 'eth0'));
   assert.ok(hist.knownNics.some((n) => n.name === 'wlan0'));
 });
+
+test('6h and 24h downsampled telemetry keeps continuous chartGapThresholdMs and truthful uptimePct', () => {
+  const downDevId = 'dev-down-uptime-1';
+  dbMod.db
+    .prepare(
+      `INSERT OR REPLACE INTO devices (
+        id, mesh_node_id, tenant_id, hostname, os_type, status, lifecycle_state,
+        companion_installed, disk_total_gb, disk_free_gb, cpu_usage, ram_total_gb, ram_used_gb
+      ) VALUES (?, 'node//down1', ?, 'DOWN-UP-01', 'windows', 'online', 'active', 1, 500, 300, 20, 16, 6)`
+    )
+    .run(downDevId, tenantId);
+
+  const nowMs = Date.now();
+  const insertStmt = dbMod.db.prepare(
+    `INSERT INTO device_telemetry_history (
+       device_id, cpu_usage, ram_used_gb, ram_total_gb, disk_used_pct, disk_free_gb, disk_total_gb,
+       net_rx_mbps, net_tx_mbps, recorded_at
+     ) VALUES (?, 25, 6, 16, 40, 300, 500, 1.0, 0.5, ?)`
+  );
+  // Insert 360 samples (6h @ 60s) with ONE genuine 10-minute gap (minutes 100..109 omitted)
+  dbMod.db.transaction(() => {
+    for (let m = 359; m >= 0; m--) {
+      if (m >= 100 && m <= 109) continue;
+      insertStmt.run(downDevId, new Date(nowMs - m * 60_000).toISOString());
+    }
+  })();
+
+  const hist6h = telemetryMod.queryDeviceTelemetryHistory(downDevId, '6h');
+  assert.ok(hist6h.uptimePct !== null && hist6h.uptimePct > 90 && hist6h.uptimePct < 99.5, `Expected ~97% uptime at 6h, got ${hist6h.uptimePct}`);
+  assert.equal(hist6h.offlineIntervals.length, 1, 'Expected exactly 1 genuine offline interval');
+  assert.ok(hist6h.gapThresholdMs >= 300_000, `Expected chartGapThresholdMs to exceed downsampled step, got ${hist6h.gapThresholdMs}`);
+});

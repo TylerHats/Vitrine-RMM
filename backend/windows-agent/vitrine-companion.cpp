@@ -1718,7 +1718,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   bool compSigned = pObj.getBool("signed", false);
   bool checkRev = pObj.getBool("checkRevocation", false);
   bool autoRb = pObj.getBool("autoRollback", true);
-  std::string targetVer = pObj.getStr("targetVersion", "3.7.0");
+  std::string targetVer = pObj.getStr("targetVersion", "3.8.0");
   std::string pinnedPubB64 =
       trimAscii(readTextFile(joinPath(selfDir, L"update-signing-key")));
 
@@ -1732,11 +1732,11 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
 
   // Semver anti-downgrade check (fail closed on unparseable targetVersion unless allowDowngrade + Ed25519 signature)
   int verCmp = 0;
-  bool parsedVer = compareWinSemver(targetVer, "3.7.0", verCmp);
+  bool parsedVer = compareWinSemver(targetVer, "3.8.0", verCmp);
   if (!parsedVer || verCmp < 0) {
     bool allowDowngrade = pObj.getBool("allowDowngrade", false) && !pinnedPubB64.empty() && !trimAscii(compSig).empty();
     if (!allowDowngrade) {
-      outErr = "Refusing OTA downgrade from 3.7.0 to " + targetVer;
+      outErr = "Refusing OTA downgrade from 3.8.0 to " + targetVer;
       return false;
     }
   }
@@ -1814,7 +1814,7 @@ static bool performWindowsOtaUpdate(const std::wstring &selfDir,
   DeleteFileW(oldExe.c_str());
 
   std::string pendJson =
-      "{\"previousVersion\":\"3.7.0\",\"targetVersion\":\"" +
+      "{\"previousVersion\":\"3.8.0\",\"targetVersion\":\"" +
       jsonEscape(targetVer) + "\",\"attempts\":0,\"hasTrayPrev\":" +
       std::string(hasTrayPrev ? "true" : "false") +
       ",\"autoRollback\":" + std::string(autoRb ? "true" : "false") + "}";
@@ -4584,7 +4584,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
               decsJson += "]";
               ws.sendText(
                   "{\"type\":\"hello\",\"variant\":\"windows-native\",\"osType\":\"windows\","
-                  "\"version\":\"3.7.0\",\"trayVersion\":\"3.7.0\",\"protocolVersion\":3,"
+                  "\"version\":\"3.8.0\",\"trayVersion\":\"3.8.0\",\"protocolVersion\":3,"
                   "\"cpuCores\":" + std::to_string(cpuCores) +
                   ",\"capabilities\":" + capsJson +
                   ",\"videoEncoders\":" + encsJson +
@@ -4601,7 +4601,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
             if (fullInv) lastFullInventoryEpoch = nowInitEp;
             checkinCount++;
             std::string initTel =
-                collectCheckinPayloadJson(devId, sampler, fullInv);
+                collectCheckinPayloadJson(devId, sampler, fullInv, srv, allowSelfSigned);
             appendOtaStatusFields(initTel, otaVerifiedPendingReport, selfDir);
             ws.sendText("{\"type\":\"telemetry\",\"payload\":" + initTel + "}");
             uint64_t lastSentMs = GetTickCount64();
@@ -5015,7 +5015,7 @@ static void runWorkerLoop(const std::wstring &qsDirOverride = L"") {
         if (includeFullInventory) lastFullInventoryEpoch = nowFbEp;
         checkinCount++;
         std::string payload =
-            collectCheckinPayloadJson(devId, sampler, includeFullInventory);
+            collectCheckinPayloadJson(devId, sampler, includeFullInventory, srv, allowSelfSigned);
         appendOtaStatusFields(payload, otaVerifiedPendingReport, selfDir);
         HttpResponse resp =
             httpRequest(srv + "/api/agent/checkin", "POST", payload,
@@ -5094,6 +5094,19 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
   SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
   int argc = 0;
   LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+  if (argc >= 2 && _wcsicmp(argv[1], L"--ghost-anchor") == 0) {
+    LocalFree(argv);
+    return vitrine_ghost_apps::runGhostAnchor();
+  }
+  if (argc >= 2 && _wcsicmp(argv[1], L"--ghost-file-explorer") == 0) {
+    std::wstring startDir = (argc >= 3) ? argv[2] : L"C:\\";
+    LocalFree(argv);
+    return vitrine_ghost_apps::runGhostFileExplorer(startDir);
+  }
+  if (argc >= 2 && _wcsicmp(argv[1], L"--ghost-control-panel") == 0) {
+    LocalFree(argv);
+    return vitrine_ghost_apps::runGhostControlPanel();
+  }
   if (argc >= 8 && _wcsicmp(argv[1], L"--media-helper") == 0) {
     std::wstring pipeName = argv[2];
     std::string sid = wideToUtf8(argv[3]);

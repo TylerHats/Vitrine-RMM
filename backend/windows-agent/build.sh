@@ -305,7 +305,7 @@ echo "[INFO] Compiling 5 Windows PE templates in parallel (max jobs: $JOBS)"
 
 wait_for_slot
 build_target "vitrine-companion-template.exe" "vitrine-companion.cpp" "vitrine-companion.rc" \
-  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lbcrypt &
+  -lwinhttp -lwintrust -lcrypt32 -lnetapi32 -ladvapi32 -liphlpapi -lws2_32 -lwtsapi32 -lcomctl32 -lshell32 -luser32 -lgdi32 -lole32 -loleaut32 -luuid -lbcrypt &
 BUILD_PIDS+=($!)
 
 wait_for_slot

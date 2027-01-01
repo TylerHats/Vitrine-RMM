@@ -7,6 +7,7 @@
 #include "tiny_jpeg.hpp"
 #include "win_h264.hpp"
 #include "win_privacy.hpp"
+#include "win_ghost_apps.hpp"
 #include <dxgi1_2.h>
 #include <uiautomation.h>
 #include <climits>
@@ -1584,6 +1585,7 @@ class WinMediaSessionManager {
       return;
     }
     if (mtype == "ghost_clear") {
+      vitrine_ghost_apps::signalGhostClearEvent();
       InterlockedExchange(&ghostClearPending, 1L);
       if (hWakeEvent) SetEvent(hWakeEvent);
       return;
@@ -1938,16 +1940,23 @@ class WinMediaSessionManager {
       return L"\"" + joinPath(baseWin, L"regedit.exe") + L"\"";
     }
     if (cLow == "explorer" || cLow == "explorer.exe") {
+      wchar_t selfExe[MAX_PATH]{};
+      if (GetModuleFileNameW(nullptr, selfExe, MAX_PATH) > 0) {
+        return L"\"" + std::wstring(selfExe) + L"\" --ghost-file-explorer";
+      }
       wchar_t winDir[MAX_PATH]{};
       UINT wLen = GetWindowsDirectoryW(winDir, MAX_PATH);
       std::wstring baseWin = (wLen > 0 && wLen < MAX_PATH) ? std::wstring(winDir, wLen) : L"C:\\Windows";
-      // Space-separated /separate with real path opens a standalone Explorer window reliably on Win11
       return L"\"" + joinPath(baseWin, L"explorer.exe") + L"\" /separate C:\\";
     }
     if (cLow == "mmc" || cLow == "mmc.exe") {
       return L"\"" + getSystemBinaryPath(L"mmc.exe") + L"\"";
     }
     if (cLow == "control" || cLow == "control.exe") {
+      wchar_t selfExe[MAX_PATH]{};
+      if (GetModuleFileNameW(nullptr, selfExe, MAX_PATH) > 0) {
+        return L"\"" + std::wstring(selfExe) + L"\" --ghost-control-panel";
+      }
       return L"\"" + getSystemBinaryPath(L"control.exe") + L"\"";
     }
     if (cLow == "msiexec" || cLow == "msiexec.exe") {
@@ -3222,6 +3231,12 @@ class WinMediaSessionManager {
         postStatus(activeSessionId, "error", "Failed to create/open persistent Win32 Ghost desktop");
         return;
       }
+      {
+        wchar_t selfExe[MAX_PATH]{};
+        if (GetModuleFileNameW(nullptr, selfExe, MAX_PATH) > 0) {
+          vitrine_ghost_apps::ensureGhostAnchorRunning(selfExe);
+        }
+      }
       if (!SetThreadDesktop(hGhostDesk)) {
         InterlockedExchange(&fatalErrorFlag, 1);
         postStatus(activeSessionId, "error", "Failed to bind worker thread to persistent Ghost desktop");
@@ -4296,7 +4311,9 @@ class WinMediaSessionManager {
       return;
     }
 
-    HANDLE newJob = createKillOnCloseJob();
+    // Keep Ghost session helper and spawned desktop apps out of a kill-on-close Job Object
+    // so disconnecting or switching between Ghost and Interactive never resets VitrineGhost.
+    HANDLE newJob = (mode == "ghost") ? nullptr : createKillOnCloseJob();
     EnterCriticalSection(&proxyCs);
     hHelperJob = newJob;
     LeaveCriticalSection(&proxyCs);

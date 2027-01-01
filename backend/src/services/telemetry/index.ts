@@ -725,6 +725,7 @@ export function queryDeviceTelemetryHistory(
   const MAX_POINTS = 180;
   const MAX_RAW_QUERY_ROWS = 10000;
   let points: TelemetryHistoryPoint[];
+  let rawTsList: number[] = [];
   let sampleCount: number;
   let cpuStats: TelemetrySeriesStats;
   let ramPctStats: TelemetrySeriesStats;
@@ -874,6 +875,10 @@ export function queryDeviceTelemetryHistory(
     ({ points, sampleCount, cpuStats, ramPctStats, ramUsedStats, diskPctStats, netStats } = runBucketedQuery(
       Math.max(14400, Math.floor((hours * 3600) / MAX_POINTS))
     ));
+    rawTsList = points
+      .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+      .filter((ms) => Number.isFinite(ms))
+      .sort((a, b) => a - b);
   } else {
     const rawRows = db
       .prepare(`
@@ -890,6 +895,10 @@ export function queryDeviceTelemetryHistory(
       ({ points, sampleCount, cpuStats, ramPctStats, ramUsedStats, diskPctStats, netStats } = runBucketedQuery(
         Math.max(60, Math.floor((hours * 3600) / MAX_POINTS))
       ));
+      rawTsList = points
+        .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+        .filter((ms) => Number.isFinite(ms))
+        .sort((a, b) => a - b);
     } else {
       const mapped: TelemetryHistoryPoint[] = rawRows.map((r) => {
         const ramTotal = Number(r.ram_total_gb || 0);
@@ -915,6 +924,10 @@ export function queryDeviceTelemetryHistory(
         };
       });
 
+      rawTsList = mapped
+        .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+        .filter((ms) => Number.isFinite(ms))
+        .sort((a, b) => a - b);
       sampleCount = mapped.length;
       points = mapped;
       if (mapped.length > MAX_POINTS) {
@@ -1034,10 +1047,32 @@ export function queryDeviceTelemetryHistory(
       .filter((e) => Number.isFinite(e.tsMs));
   } catch {}
 
-  const tsList = points
-    .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
-    .filter((ms) => Number.isFinite(ms))
-    .sort((a, b) => a - b);
+  const tsList = rawTsList.length > 0
+    ? rawTsList
+    : points
+        .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+        .filter((ms) => Number.isFinite(ms))
+        .sort((a, b) => a - b);
+
+  // Compute chartGapThresholdMs using the actual spacing of the returned (possibly downsampled) points
+  // so healthy 6h/24h downsampled lines NEVER break into disconnected blobs!
+  let medianPointStepMs = 0;
+  if (points.length >= 2) {
+    const pTs = points
+      .map((p) => parseUtcSqlTimestampMs(p.recorded_at))
+      .filter((ms) => Number.isFinite(ms))
+      .sort((a, b) => a - b);
+    const deltas: number[] = [];
+    for (let i = 1; i < pTs.length; i++) {
+      const d = pTs[i] - pTs[i - 1];
+      if (d > 0) deltas.push(d);
+    }
+    if (deltas.length > 0) {
+      deltas.sort((a, b) => a - b);
+      medianPointStepMs = deltas[Math.floor(deltas.length / 2)];
+    }
+  }
+  const chartGapThresholdMs = Math.max(gapThresholdMs, Math.round(medianPointStepMs * 2.6));
 
   // Build truthful timeline segments preserving true unclipped actualStart / actualEnd
   const devCurrentlyOnline = String(dev?.status || '').toLowerCase() === 'online';
@@ -1244,7 +1279,7 @@ export function queryDeviceTelemetryHistory(
     retentionDays,
     windowStart: new Date(windowStartMs).toISOString(),
     windowEnd: new Date(windowEndMs).toISOString(),
-    gapThresholdMs,
+    gapThresholdMs: chartGapThresholdMs,
     uptimePct,
     uptimeSegments,
     offlineIntervals,

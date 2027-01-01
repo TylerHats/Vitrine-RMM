@@ -346,7 +346,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
     const prev = updaterStatus?.lastCompletedUpdate;
     requestConfirm({
       title: 'Roll Back Last Server Update',
-      description: `Roll back from v${updaterStatus?.installedVersion || '3.7.0'} (${updaterStatus?.installedCommit || 'HEAD'}) to ${prev?.from_version ? `v${prev.from_version} ` : ''}(${prev?.from_commit || 'previous commit'})${prev?.backup_id ? ` and restore backup ${prev.backup_id}` : ''}?`,
+      description: `Roll back from v${updaterStatus?.installedVersion || '3.8.0'} (${updaterStatus?.installedCommit || 'HEAD'}) to ${prev?.from_version ? `v${prev.from_version} ` : ''}(${prev?.from_commit || 'previous commit'})${prev?.backup_id ? ` and restore backup ${prev.backup_id}` : ''}?`,
       confirmLabel: 'Execute Rollback',
       variant: 'danger',
       onConfirm: () => {
@@ -603,7 +603,7 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
                 Installed Version:{' '}
                 <strong>
                   {(() => {
-                    const rawBase = String(updaterStatus?.installedVersion || formData.installed_version || '3.7.0').replace(/^v/i, '');
+                    const rawBase = String(updaterStatus?.installedVersion || formData.installed_version || '3.8.0').replace(/^v/i, '');
                     const instCommit = String(updaterStatus?.installedCommit || formData.installed_commit || '').trim();
                     const activeCh = updaterStatus?.channel || formData.update_channel;
                     if (activeCh === 'alpha' && /^[0-9a-f]{7,40}$/i.test(instCommit)) {

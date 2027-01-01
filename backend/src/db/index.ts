@@ -107,7 +107,7 @@ export const RECORDINGS_DIR_PATH = RECORDINGS_DIR;
 export const PACKAGES_DIR_PATH = PACKAGES_DIR;
 export const TMP_DIR_PATH = TMP_DIR;
 export const DB_FILE_PATH = DB_PATH;
-export const APP_VERSION = '3.7.0';
+export const APP_VERSION = '3.8.0';
 export const APP_SCHEMA_VERSION = 25;
 export const QUICKSUPPORT_SANDBOX_TENANT_ID = 't-quicksupport';
 
@@ -779,8 +779,8 @@ export function initDatabase() {
       file_path TEXT NOT NULL,
       size_bytes INTEGER NOT NULL DEFAULT 0,
       trigger_type TEXT NOT NULL DEFAULT 'manual',
-      app_version TEXT NOT NULL DEFAULT '3.7.0',
-      git_commit TEXT NOT NULL DEFAULT 'v3.7.0',
+      app_version TEXT NOT NULL DEFAULT '3.8.0',
+      git_commit TEXT NOT NULL DEFAULT 'v3.8.0',
       db_schema_version INTEGER NOT NULL DEFAULT 24,
       sha256_hash TEXT NOT NULL,
       includes_branding INTEGER NOT NULL DEFAULT 1,
@@ -1479,7 +1479,7 @@ export function runDatabaseMigrations() {
   safeAddColumn('psa_integrations', 'auto_close_on_resolve INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('devices', "last_backup_status TEXT NOT NULL DEFAULT 'Unconfigured'");
   safeAddColumn('devices', 'last_backup_at TEXT');
-  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.7.0'");
+  safeAddColumn('devices', "companion_version TEXT NOT NULL DEFAULT '3.8.0'");
   safeAddColumn('devices', 'logged_in_user TEXT');
   safeAddColumn('devices', 'reboot_required INTEGER NOT NULL DEFAULT 0');
   safeAddColumn('devices', 'reboot_schedule_json TEXT');
@@ -1619,8 +1619,8 @@ export function runDatabaseMigrations() {
   safeAddColumn('settings', "letsencrypt_email TEXT NOT NULL DEFAULT ''");
   safeAddColumn('settings', "update_channel TEXT NOT NULL DEFAULT 'stable'");
   safeAddColumn('settings', "agent_slots_config_json TEXT NOT NULL DEFAULT '{}'");
-  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.7.0'");
-  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.7.0'");
+  safeAddColumn('settings', "installed_version TEXT NOT NULL DEFAULT '3.8.0'");
+  safeAddColumn('settings', "installed_commit TEXT NOT NULL DEFAULT 'v3.8.0'");
   safeAddColumn('settings', 'db_schema_version INTEGER NOT NULL DEFAULT 24');
   safeAddColumn('settings', 'update_auto_backup INTEGER NOT NULL DEFAULT 1');
   safeAddColumn('settings', 'update_auto_rollback INTEGER NOT NULL DEFAULT 1');

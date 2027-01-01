@@ -1080,6 +1080,7 @@ export function registerGlobalAuthHook(server: FastifyInstance): void {
       pathname === '/api/health' ||
       pathname === '/api/updater/progress' ||
       pathname === '/api/agent/enroll' ||
+      pathname === '/api/agent/my-ip' ||
       pathname === '/api/agent/consent-response' ||
       pathname === '/api/agent/checkin' ||
       pathname === '/api/agent/chat' ||

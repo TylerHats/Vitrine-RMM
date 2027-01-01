@@ -41,12 +41,13 @@ function isImageAttachment(msg: ChatMessage): boolean {
   return false;
 }
 
-const SAFE_CHAT_ATTACHMENT_PATH_RE = /^\/api\/devices\/[A-Za-z0-9._%-]+\/chat\/attachments\/[A-Za-z0-9._%-]+(?:\?.*)?$/;
+const SAFE_CHAT_ATTACHMENT_PATH_RE = /^\/api\/devices\/[A-Za-z0-9._%-]+\/chat\/attachments\/[A-Za-z0-9._%-]+(?:\?[^#\s]*)?$/;
+const SAFE_BLOB_URL_RE = /^blob:https?:\/\/[^\s]+$/i;
 
 function sanitizeChatAttachmentUrl(raw?: string | null, fallback?: string | null): string | null {
   for (const cand of [raw, fallback]) {
     const trimmed = String(cand || '').trim();
-    if (SAFE_CHAT_ATTACHMENT_PATH_RE.test(trimmed)) return trimmed;
+    if (SAFE_CHAT_ATTACHMENT_PATH_RE.test(trimmed) || SAFE_BLOB_URL_RE.test(trimmed)) return trimmed;
   }
   return null;
 }
@@ -578,31 +579,35 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                     <span>{new Date(msg.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
                   </div>
 
-                  {isImg && attUrl && (
-                    <a href={attUrl} target="_blank" rel="noopener noreferrer" title={`Open ${msg.attachment_name || 'image'}`}>
-                      <img
-                        src={attUrl}
-                        alt={msg.attachment_name || 'Chat attachment'}
-                        style={{
-                          maxWidth: '280px',
-                          maxHeight: '220px',
-                          borderRadius: '8px',
-                          objectFit: 'contain',
-                          display: 'block',
-                          border: '1px solid var(--glass-border)',
-                          background: 'rgba(0,0,0,0.2)'
-                        }}
-                      />
-                    </a>
-                  )}
+                  {(() => {
+                    const safeAttUrl = sanitizeChatAttachmentUrl(attUrl);
+                    return (
+                      <>
+                        {isImg && safeAttUrl && (
+                          <a href={safeAttUrl} target="_blank" rel="noopener noreferrer" title={`Open ${msg.attachment_name || 'image'}`}>
+                            <img
+                              src={safeAttUrl}
+                              alt={msg.attachment_name || 'Chat attachment'}
+                              style={{
+                                maxWidth: '280px',
+                                maxHeight: '220px',
+                                borderRadius: '8px',
+                                objectFit: 'contain',
+                                display: 'block',
+                                border: '1px solid var(--glass-border)',
+                                background: 'rgba(0,0,0,0.2)'
+                              }}
+                            />
+                          </a>
+                        )}
 
-                  {hasAttachment && attUrl && (!isImg || msg.attachment_name) && (
-                    <a
-                      href={attUrl}
-                      download={msg.attachment_name || 'attachment'}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      style={{
+                        {hasAttachment && safeAttUrl && (!isImg || msg.attachment_name) && (
+                          <a
+                            href={safeAttUrl}
+                            download={msg.attachment_name || 'attachment'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            style={{
                         display: 'inline-flex',
                         alignItems: 'center',
                         gap: '0.45rem',
@@ -626,8 +631,11 @@ export const ChatTab: React.FC<ChatTabProps> = ({
                         </span>
                       )}
                       <Download size={13} style={{ color: 'var(--primary)', flexShrink: 0 }} />
-                    </a>
-                  )}
+                          </a>
+                        )}
+                      </>
+                    );
+                  })()}
 
                   {msg.message && (
                     <div style={{ fontSize: '0.85rem', color: 'var(--text-main)', lineHeight: 1.45, whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>

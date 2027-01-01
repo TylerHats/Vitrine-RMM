@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Vitrine RMM"
             VALUE "FileDescription", "Vitrine RMM Desktop Support Tray"
-            VALUE "FileVersion", "3.7.0.0"
+            VALUE "FileVersion", "3.8.0.0"
             VALUE "InternalName", "vitrine-tray.exe"
             VALUE "LegalCopyright", "GNU AGPL v3"
             VALUE "OriginalFilename", "vitrine-tray.exe"
             VALUE "ProductName", "Vitrine RMM"
-            VALUE "ProductVersion", "3.7.0.0"
+            VALUE "ProductVersion", "3.8.0.0"
         END
     END
     BLOCK "VarFileInfo"

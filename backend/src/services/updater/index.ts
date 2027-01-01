@@ -390,7 +390,7 @@ export class SystemUpdaterService {
             if (stableOnly.length > 0) {
               this.cachedReleases = stableOnly
                 .map((r: any) => {
-                  const tag = String(r.tag_name || 'v3.7.0').trim();
+                  const tag = String(r.tag_name || 'v3.8.0').trim();
                   const ver = tag.replace(/^v/i, '');
                   const rawTargetCommitish = String(r.target_commitish || '').trim();
                   const isHexCommitSha = /^[0-9a-f]{7,40}$/i.test(rawTargetCommitish);
@@ -1640,23 +1640,27 @@ export class SystemUpdaterService {
         }
 
         this.setProgress(
-          { phase: 'signing', label: 'Verifying code signing & re-signing Windows templates...', percent: 86 },
-          'Refreshing OTA caches and re-signing Windows PE templates'
+          { phase: 'signing', label: 'Verifying code signing & updating Windows template signatures...', percent: 86 },
+          'Checking Windows PE template signatures and refreshing OTA caches'
         );
-        codeSigningService.clearSignedTemplateCache();
-        clearOtaPlatformCache();
-        invalidateOtaShaCache();
-
-        // Re-verify code signing pipeline, re-sign all 5 Windows PE templates + clear OTA caches
-        const signingPipe = await installerGenerator.runSigningPipeline({
-          os: 'windows',
-          mode: 'permanent'
-        });
-        const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(true, targetVersion);
+        const templateResign = await codeSigningService.autoResignTemplatesOnVersionUpdate(
+          false,
+          getActiveWindowsSigningStampKey()
+        );
         clearOtaPlatformCache();
         invalidateOtaShaCache();
         const ms2AgentsResigned = Boolean(templateResign.signedCount > 0 && templateResign.failedCount === 0);
-        void signingPipe;
+        if (templateResign.ran) {
+          this.setProgress(
+            { phase: 'signing', label: `Signed ${templateResign.signedCount} changed Windows template(s)`, percent: 90 },
+            `Signed ${templateResign.signedCount} Windows template(s) (failed: ${templateResign.failedCount})`
+          );
+        } else {
+          this.setProgress(
+            { phase: 'signing', label: 'Windows template signatures already current (skipped re-sign)', percent: 90 },
+            'Windows PE templates already match current binary hashes and signing config'
+          );
+        }
 
         const restartScheduled = Boolean(gitUpdated && (process.env.INVOCATION_ID || explicitGitSelfPull));
         const restartRequired = Boolean(gitUpdated && !restartScheduled);

@@ -670,6 +670,7 @@ class PosixMediaManager {
   pid_t ghostDbusPid = -1;
   std::string ghostDisplay;
   std::string ghostXauthPath;
+  std::vector<uint8_t> ghostCookieVec;
   std::string ghostXdgDir;
   std::string ghostDbusAddr;
   std::vector<pid_t> ghostChildPids;
@@ -700,6 +701,7 @@ class PosixMediaManager {
   PosixMediaManager() = default;
   ~PosixMediaManager() {
     stop();
+    cleanupGhostProcesses();
   }
   PosixMediaManager(const PosixMediaManager&) = delete;
   PosixMediaManager& operator=(const PosixMediaManager&) = delete;
@@ -969,7 +971,8 @@ class PosixMediaManager {
     if (worker.joinable()) {
       worker.join();
     }
-    cleanupGhostProcesses();
+    // Keep Linux Ghost Xvfb + WM + apps persistent across reconnects/mode switches.
+    // Cleanup only happens on explicit "ghost_clear" or agent shutdown.
     sessionId.clear();
     wsPtr = nullptr;
   }
@@ -978,6 +981,10 @@ class PosixMediaManager {
     if (sessionId.empty()) return;
     if (mtype == "media_stop") {
       stop();
+      return;
+    }
+    if (mtype == "ghost_clear") {
+      cleanupGhostProcesses();
       return;
     }
     if (mtype == "ghost_launch") {
@@ -5014,102 +5021,120 @@ finally:
         return;
       }
 
-      for (int n = 90; n <= 99; ++n) {
-        std::string sockPath = "/tmp/.X11-unix/X" + std::to_string(n);
-        if (!fileExists(sockPath)) {
-          targetDisp = ":" + std::to_string(n);
-          break;
-        }
-      }
-      if (targetDisp.empty()) targetDisp = ":99";
-      ghostDisplay = targetDisp;
-      std::string rtRoot = resolveSecureRuntimeRoot();
-      if (rtRoot.empty()) {
-        sendStatus(sid, "error", "Failed to locate secure runtime directory for Ghost Session");
-        cleanupGhostProcesses();
-        restoreX11Handlers();
-        closeX11Libs();
-        return;
-      }
-      std::string cleanSid = sanitizeId(sid, "s", 24);
-      ghostXdgDir = rtRoot + "/xdg-" + cleanSid;
-      ::mkdir(ghostXdgDir.c_str(), 0700);
-      ::chmod(ghostXdgDir.c_str(), 0700);
-      ghostXauthPath = rtRoot + "/xauth-" + cleanSid;
-      activeXauthPath = ghostXauthPath;
-      uint8_t ghostCookie[16]{};
-      if (!writePrivateXauthFile(ghostXauthPath, targetDisp.substr(1), ghostCookie)) {
-        sendStatus(sid, "error", "Failed to provision private Xauthority cookie for Ghost Session");
-        cleanupGhostProcesses();
-        restoreX11Handlers();
-        closeX11Libs();
-        return;
-      }
-
       int ghostW = (maxWidth.load() >= 1920) ? 1920 : 1280;
       int ghostH = (ghostW == 1920) ? 1080 : 720;
-      std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 " + std::to_string(ghostW) + "x" + std::to_string(ghostH) +
-          "x24 -nolisten tcp -auth \"" + ghostXauthPath + "\"";
-      xvfbPid = spawnOnDisplay("", xvfbCmd);
 
-      std::string dispSock = "/tmp/.X11-unix/X" + targetDisp.substr(1);
-      std::vector<uint8_t> ckVec(ghostCookie, ghostCookie + 16);
-      for (int tries = 0; tries < 30 && !stopReq; ++tries) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        if (!fileExists(dispSock)) continue;
-        disp = openDisplayWithAuth(targetDisp, "MIT-MAGIC-COOKIE-1", ckVec, &x11IoDisconnected);
-        if (disp) break;
+      // Reattach to existing persistent Ghost Xvfb display if still alive
+      if (xvfbPid > 0 && ::kill(xvfbPid, 0) == 0 && !ghostDisplay.empty() && !ghostCookieVec.empty()) {
+        targetDisp = ghostDisplay;
+        activeXauthPath = ghostXauthPath;
+        disp = openDisplayWithAuth(targetDisp, "MIT-MAGIC-COOKIE-1", ghostCookieVec, &x11IoDisconnected);
+        if (disp) {
+          pendingInitialGhostApp = false;
+          std::string ghostDispJson = "[{\"index\":0,\"name\":\"Ghost Virtual Display\",\"width\":" +
+              std::to_string(ghostW) + ",\"height\":" + std::to_string(ghostH) +
+              ",\"left\":0,\"top\":0,\"primary\":true}]";
+          sendStatus(sid, "active", "Reattached persistent Xvfb Ghost Display on " + targetDisp, targetDisp, ghostDispJson, 0, "[]");
+        }
       }
+
       if (!disp) {
-        sendStatus(sid, "error", "Failed to start Xvfb Ghost X11 display on " + targetDisp);
         cleanupGhostProcesses();
-        restoreX11Handlers();
-        closeX11Libs();
-        return;
-      }
+        for (int n = 90; n <= 99; ++n) {
+          std::string sockPath = "/tmp/.X11-unix/X" + std::to_string(n);
+          if (!fileExists(sockPath)) {
+            targetDisp = ":" + std::to_string(n);
+            break;
+          }
+        }
+        if (targetDisp.empty()) targetDisp = ":99";
+        ghostDisplay = targetDisp;
+        std::string rtRoot = resolveSecureRuntimeRoot();
+        if (rtRoot.empty()) {
+          sendStatus(sid, "error", "Failed to locate secure runtime directory for Ghost Session");
+          cleanupGhostProcesses();
+          restoreX11Handlers();
+          closeX11Libs();
+          return;
+        }
+        std::string cleanSid = sanitizeId(sid, "s", 24);
+        ghostXdgDir = rtRoot + "/xdg-" + cleanSid;
+        ::mkdir(ghostXdgDir.c_str(), 0700);
+        ::chmod(ghostXdgDir.c_str(), 0700);
+        ghostXauthPath = rtRoot + "/xauth-" + cleanSid;
+        activeXauthPath = ghostXauthPath;
+        uint8_t ghostCookie[16]{};
+        if (!writePrivateXauthFile(ghostXauthPath, targetDisp.substr(1), ghostCookie)) {
+          sendStatus(sid, "error", "Failed to provision private Xauthority cookie for Ghost Session");
+          cleanupGhostProcesses();
+          restoreX11Handlers();
+          closeX11Libs();
+          return;
+        }
 
-      // Start isolated session D-Bus daemon for GTK4/Qt/Chromium apps inside Ghost session
-      std::string dbusDaemonBin = findBinaryInPath({"dbus-daemon"});
-      if (!dbusDaemonBin.empty()) {
-        std::string dbusSockPath = ghostXdgDir + "/bus";
-        ::unlink(dbusSockPath.c_str());
-        ghostDbusAddr = "unix:path=" + dbusSockPath;
-        std::string dbusCmd = dbusDaemonBin + " --session --nopidfile --nofork --address=\"" + ghostDbusAddr + "\"";
-        ghostDbusPid = spawnOnDisplay(targetDisp, dbusCmd);
-        for (int wi = 0; wi < 10 && !fileExists(dbusSockPath); ++wi) {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-        }
-        if (!fileExists(dbusSockPath)) ghostDbusAddr.clear();
-      }
+        std::string xvfbCmd = xvfbBin + " " + targetDisp + " -screen 0 " + std::to_string(ghostW) + "x" + std::to_string(ghostH) +
+            "x24 -nolisten tcp -auth \"" + ghostXauthPath + "\"";
+        xvfbPid = spawnOnDisplay("", xvfbCmd);
 
-      std::string wmBin = findBinaryInPath({"openbox", "fluxbox", "xfwm4", "metacity", "kwin_x11"});
-      if (!wmBin.empty()) {
-        std::string wmCmd = wmBin;
-        if (wmBin.rfind("/openbox") != std::string::npos || wmBin == "openbox") {
-          wmCmd += " --sm-disable";
+        std::string dispSock = "/tmp/.X11-unix/X" + targetDisp.substr(1);
+        ghostCookieVec.assign(ghostCookie, ghostCookie + 16);
+        for (int tries = 0; tries < 30 && !stopReq; ++tries) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(100));
+          if (!fileExists(dispSock)) continue;
+          disp = openDisplayWithAuth(targetDisp, "MIT-MAGIC-COOKIE-1", ghostCookieVec, &x11IoDisconnected);
+          if (disp) break;
         }
-        if (ghostDbusAddr.empty()) {
-          std::string drs = findBinaryInPath({"dbus-run-session"});
-          if (!drs.empty()) wmCmd = drs + " -- " + wmCmd;
+        if (!disp) {
+          sendStatus(sid, "error", "Failed to start Xvfb Ghost X11 display on " + targetDisp);
+          cleanupGhostProcesses();
+          restoreX11Handlers();
+          closeX11Libs();
+          return;
         }
-        wmPid = spawnOnDisplay(targetDisp, wmCmd);
-        // Wait briefly for EWMH WM to claim the display before mapping initial windows
-        unsigned long wmChkAtom = x11PodInternAtom(&xfns, disp, "_NET_SUPPORTING_WM_CHECK", 0, &x11IoDisconnected);
-        for (int wi = 0; wi < 16 && !stopReq && !x11IoDisconnected && wmChkAtom; ++wi) {
-          unsigned long actualT = 0, nItems = 0;
-          int actualF = 0;
-          unsigned char* pData = nullptr;
-          int rc = x11PodGetWindowProperty(&xfns, disp, xfns.root(disp, xfns.screen(disp)),
-                                           wmChkAtom, 1, 0, &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
-          if (pData && xfns.xfree) xfns.xfree(pData);
-          if (rc == 0 && nItems > 0) break;
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+        // Start isolated session D-Bus daemon for GTK4/Qt/Chromium apps inside Ghost session
+        std::string dbusDaemonBin = findBinaryInPath({"dbus-daemon"});
+        if (!dbusDaemonBin.empty()) {
+          std::string dbusSockPath = ghostXdgDir + "/bus";
+          ::unlink(dbusSockPath.c_str());
+          ghostDbusAddr = "unix:path=" + dbusSockPath;
+          std::string dbusCmd = dbusDaemonBin + " --session --nopidfile --nofork --address=\"" + ghostDbusAddr + "\"";
+          ghostDbusPid = spawnOnDisplay(targetDisp, dbusCmd);
+          for (int wi = 0; wi < 10 && !fileExists(dbusSockPath); ++wi) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+          if (!fileExists(dbusSockPath)) ghostDbusAddr.clear();
         }
+
+        std::string wmBin = findBinaryInPath({"openbox", "fluxbox", "xfwm4", "metacity", "kwin_x11"});
+        if (!wmBin.empty()) {
+          std::string wmCmd = wmBin;
+          if (wmBin.rfind("/openbox") != std::string::npos || wmBin == "openbox") {
+            wmCmd += " --sm-disable";
+          }
+          if (ghostDbusAddr.empty()) {
+            std::string drs = findBinaryInPath({"dbus-run-session"});
+            if (!drs.empty()) wmCmd = drs + " -- " + wmCmd;
+          }
+          wmPid = spawnOnDisplay(targetDisp, wmCmd);
+          // Wait briefly for EWMH WM to claim the display before mapping initial windows
+          unsigned long wmChkAtom = x11PodInternAtom(&xfns, disp, "_NET_SUPPORTING_WM_CHECK", 0, &x11IoDisconnected);
+          for (int wi = 0; wi < 16 && !stopReq && !x11IoDisconnected && wmChkAtom; ++wi) {
+            unsigned long actualT = 0, nItems = 0;
+            int actualF = 0;
+            unsigned char* pData = nullptr;
+            int rc = x11PodGetWindowProperty(&xfns, disp, xfns.root(disp, xfns.screen(disp)),
+                                             wmChkAtom, 1, 0, &actualT, &actualF, &nItems, &pData, &x11IoDisconnected);
+            if (pData && xfns.xfree) xfns.xfree(pData);
+            if (rc == 0 && nItems > 0) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          }
+        }
+        std::string ghostDispJson = "[{\"index\":0,\"name\":\"Ghost Virtual Display\",\"width\":" +
+            std::to_string(ghostW) + ",\"height\":" + std::to_string(ghostH) +
+            ",\"left\":0,\"top\":0,\"primary\":true}]";
+        sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, ghostDispJson, 0, "[]");
       }
-      std::string ghostDispJson = "[{\"index\":0,\"name\":\"Ghost Virtual Display\",\"width\":" +
-          std::to_string(ghostW) + ",\"height\":" + std::to_string(ghostH) +
-          ",\"left\":0,\"top\":0,\"primary\":true}]";
-      sendStatus(sid, "active", "Isolated Xvfb Ghost Display active on " + targetDisp, targetDisp, ghostDispJson, 0, "[]");
     } else {
       std::string xauthPath;
       detectActiveLinuxX11(targetDisp, xauthPath);

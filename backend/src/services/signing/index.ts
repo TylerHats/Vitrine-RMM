@@ -1246,42 +1246,89 @@ export class CodeSigningService {
     const stagingDir = path.join(DATA_DIR_PATH, 'signing-staging');
     if (!fs.existsSync(stagingDir)) fs.mkdirSync(stagingDir, { recursive: true, mode: 0o700 });
     const exeFiles = fs.readdirSync(rawDir).filter((f) => f.endsWith('.exe'));
+    const configFp = this.getSigningConfigFingerprint();
+
+    const fileHashes = new Map<string, string>();
+    const filesToSign: string[] = [];
+    for (const f of exeFiles) {
+      const srcPath = path.join(rawDir, f);
+      let rawSha = '';
+      try {
+        rawSha = crypto.createHash('sha256').update(fs.readFileSync(srcPath)).digest('hex');
+      } catch {
+        rawSha = '';
+      }
+      fileHashes.set(f, rawSha);
+      if (!force && rawSha) {
+        const cachedBinPath = path.join(cacheDir, f);
+        const sigMetaPath = path.join(cacheDir, `${f}.sigmeta.json`);
+        if (fs.existsSync(cachedBinPath) && fs.existsSync(sigMetaPath)) {
+          try {
+            const meta = JSON.parse(fs.readFileSync(sigMetaPath, 'utf8')) as {
+              rawSha256?: string;
+              configFp?: string;
+            };
+            if (meta.rawSha256 === rawSha && meta.configFp === configFp) {
+              continue;
+            }
+          } catch {}
+        }
+      }
+      filesToSign.push(f);
+    }
+
+    if (filesToSign.length === 0) {
+      return { ran: false, signedCount: 0, failedCount: 0, version: versionToRecord };
+    }
+
     let signedCount = 0;
     let failedCount = 0;
 
-    for (const f of exeFiles) {
-      const srcPath = path.join(rawDir, f);
-      const stagedPath = path.join(stagingDir, `resign-${crypto.randomUUID().slice(0, 8)}-${f}`);
-      const tmpCachePath = path.join(cacheDir, `.${f}.tmp.${crypto.randomUUID()}`);
-      let signedFileToClean: string | undefined;
-      try {
-        fs.copyFileSync(srcPath, stagedPath);
-        const res = await this.signFile(stagedPath);
-        signedFileToClean = res.signedFilePath;
-        if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
-          fs.copyFileSync(res.signedFilePath, tmpCachePath);
-          try {
-            fs.chmodSync(tmpCachePath, 0o600);
-          } catch {}
-          fs.renameSync(tmpCachePath, path.join(cacheDir, f));
-          signedCount++;
-        } else {
+    await Promise.all(
+      filesToSign.map(async (f) => {
+        const srcPath = path.join(rawDir, f);
+        const stagedPath = path.join(stagingDir, `resign-${crypto.randomUUID().slice(0, 8)}-${f}`);
+        const tmpCachePath = path.join(cacheDir, `.${f}.tmp.${crypto.randomUUID()}`);
+        let signedFileToClean: string | undefined;
+        try {
+          fs.copyFileSync(srcPath, stagedPath);
+          const res = await this.signFile(stagedPath);
+          signedFileToClean = res.signedFilePath;
+          if (res.success && res.signedFilePath && fs.existsSync(res.signedFilePath)) {
+            fs.copyFileSync(res.signedFilePath, tmpCachePath);
+            try {
+              fs.chmodSync(tmpCachePath, 0o600);
+            } catch {}
+            fs.renameSync(tmpCachePath, path.join(cacheDir, f));
+            const rawSha = fileHashes.get(f) || '';
+            if (rawSha) {
+              try {
+                fs.writeFileSync(
+                  path.join(cacheDir, `${f}.sigmeta.json`),
+                  JSON.stringify({ rawSha256: rawSha, configFp, version: versionToRecord, signedAt: new Date().toISOString() }),
+                  { encoding: 'utf8', mode: 0o600 }
+                );
+              } catch {}
+            }
+            signedCount++;
+          } else {
+            failedCount++;
+          }
+        } catch {
           failedCount++;
+        } finally {
+          try {
+            if (fs.existsSync(tmpCachePath)) fs.unlinkSync(tmpCachePath);
+          } catch {}
+          try {
+            if (signedFileToClean && fs.existsSync(signedFileToClean)) fs.unlinkSync(signedFileToClean);
+          } catch {}
+          try {
+            if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
+          } catch {}
         }
-      } catch {
-        failedCount++;
-      } finally {
-        try {
-          if (fs.existsSync(tmpCachePath)) fs.unlinkSync(tmpCachePath);
-        } catch {}
-        try {
-          if (signedFileToClean && fs.existsSync(signedFileToClean)) fs.unlinkSync(signedFileToClean);
-        } catch {}
-        try {
-          if (fs.existsSync(stagedPath)) fs.unlinkSync(stagedPath);
-        } catch {}
-      }
-    }
+      })
+    );
 
     const stampToStore = versionToRecord;
     if (signedCount > 0 && failedCount === 0) {
