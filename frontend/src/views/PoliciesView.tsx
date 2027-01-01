@@ -1092,7 +1092,7 @@ export const PoliciesView: React.FC<PoliciesViewProps> = ({
       {/* Interactive Simulator */}
       <div style={{ display: 'grid', gridTemplateColumns: '1.2fr 1fr', gap: '1.5rem' }}>
         {/* Policy Definitions List */}
-        <div className="glass-card" style={{ padding: 0 }}>
+        <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
           <div style={{ padding: '1.25rem 1.5rem', borderBottom: '1px solid var(--glass-border)', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
             <h3 style={{ fontSize: '1.05rem', fontWeight: 600, margin: 0 }}>Defined Tier Policies ({policies.length})</h3>
           </div>

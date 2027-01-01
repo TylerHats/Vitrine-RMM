@@ -267,7 +267,7 @@ function sanitizeGhostLaunchCommand(rawInput: unknown): string | null {
   return null;
 }
 
-const MAX_VIEWER_BUFFERED_BYTES_JPEG = 2 * 1024 * 1024;
+const MAX_VIEWER_BUFFERED_BYTES_JPEG = 384 * 1024;
 const MAX_VIEWER_BUFFERED_BYTES_H264 = 512 * 1024;
 const MAX_MEDIA_FRAME_BYTES = 4 * 1024 * 1024;
 const MAX_CONCURRENT_FFMPEG_RECORDERS = 8;

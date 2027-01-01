@@ -682,7 +682,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
       })()}
 
       {activeTab === 'tickets' && (
-        <div className="glass-card" style={{ padding: 0 }}>
+        <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
           <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
             <table className="glass-table">
               <thead>
@@ -815,7 +815,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
             </div>
           </div>
 
-          <div className="glass-card" style={{ padding: 0 }}>
+          <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
             <div style={{ padding: '0.85rem 1.15rem', borderBottom: '1px solid var(--glass-border)', fontSize: '0.82rem', color: 'var(--text-muted)' }}>
               Client Sync Mapping Overrides — Change any Vitrine client between existing ITFlow clients, Create New ITFlow Client, or Disable Sync anytime. Moving away from a synced client prompts Move vs Duplicate assets.
             </div>
@@ -902,7 +902,7 @@ export const PsaSyncView: React.FC<PsaSyncViewProps> = ({ tenants: propTenants, 
       )}
 
       {isSuperAdmin && activeTab === 'connectors' && (
-        <div className="glass-card" style={{ padding: 0 }}>
+        <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
           <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
             <table className="glass-table">
               <thead>

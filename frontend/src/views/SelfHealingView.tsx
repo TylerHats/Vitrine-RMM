@@ -296,7 +296,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
         </div>
       </div>
 
-      <div className="glass-card" style={{ padding: 0 }}>
+      <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
         <div style={{ padding: '1rem 1.5rem', borderBottom: '1px solid var(--glass-border)' }}>
           <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600 }}>Configured Watchdog Monitors</h3>
         </div>
@@ -360,7 +360,7 @@ export const SelfHealingView: React.FC<SelfHealingViewProps> = ({ currentUser })
       </div>
 
       {/* Live Remediation Execution Logs */}
-      <div className="glass-card" style={{ padding: 0 }}>
+      <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
         <div style={{ padding: '1rem 1.5rem', borderBottom: '1px solid var(--glass-border)' }}>
           <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600 }}>
             Live Self-Healing Remediation &amp; Circuit Breaker Log ({logs.length})

@@ -872,9 +872,18 @@ class WinFfmpegPipeEncoder {
       smp.annexB.assign(ptr, ptr + len);
       ++frameIdx;
       EnterCriticalSection(&self->queueCs);
-      if (self->frameQueue.size() < 16) {
-        self->frameQueue.push_back(std::move(smp));
+      while (self->frameQueue.size() >= 4) {
+        bool dropped = false;
+        for (auto it = self->frameQueue.begin(); it != self->frameQueue.end(); ++it) {
+          if (!it->isKeyframe) {
+            self->frameQueue.erase(it);
+            dropped = true;
+            break;
+          }
+        }
+        if (!dropped) self->frameQueue.pop_front();
       }
+      self->frameQueue.push_back(std::move(smp));
       LeaveCriticalSection(&self->queueCs);
       if (self->hFrameEvent) SetEvent(self->hFrameEvent);
     };
@@ -1030,7 +1039,7 @@ class WinFfmpegPipeEncoder {
     } else if (codec == VideoCodec::H264) {
       cmd += L" -pix_fmt nv12 -c:v " + wEnc + L" -bf 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -bsf:v h264_metadata=aud=insert -f h264 pipe:1";
     } else if (chosenEnc == "libvpx-vp9") {
-      cmd += L" -pix_fmt yuv420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -lag-in-frames 0 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
+      cmd += L" -pix_fmt yuv420p -c:v libvpx-vp9 -deadline realtime -cpu-used 8 -row-mt 1 -lag-in-frames 0 -auto-alt-ref 0 -error-resilient 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
     } else if (chosenEnc == "vp9_qsv") {
       cmd += L" -pix_fmt nv12 -c:v vp9_qsv -bf 0 -async_depth 1 -b:v " + intToWstr(kbps) + L"k -g " + intToWstr(gop) + L" -f ivf pipe:1";
     } else if (chosenEnc == "libsvtav1") {
@@ -1242,7 +1251,16 @@ class WinH264Encoder {
 
     if (!createdHw) {
       if (requestedCodec != VideoCodec::H264) {
-        // Try registered software Media Foundation encoder MFT (e.g., VP9 Video Extensions)
+        // Prefer FFmpeg pipe encoder (libvpx-vp9 with -lag-in-frames 0 -auto-alt-ref 0,
+        // libsvtav1) over Microsoft Store software MFTs which buffer frames internally.
+        if (!findWindowsFfmpegPath(selfDir).empty()) {
+          shutdown();
+          usingFfmpegPipe = true;
+          activeCodec = requestedCodec;
+          activeHardware = false;
+          return true;
+        }
+        // Fallback: try registered software Media Foundation encoder MFT
         bool createdSwMft = false;
         if (api.pMFTEnumEx && api.pCoTaskMemFree) {
           IMFActivate** ppSw = nullptr;
@@ -1282,14 +1300,6 @@ class WinH264Encoder {
           }
         }
         if (!createdSwMft) {
-          if (!findWindowsFfmpegPath(selfDir).empty()) {
-            // Hand off to optional ffmpeg.exe codec-pack pipe encoder for VP9/AV1
-            shutdown();
-            usingFfmpegPipe = true;
-            activeCodec = requestedCodec;
-            activeHardware = false;
-            return true;
-          }
           lastError = std::string("No encoder available for ") + codecNameFromEnum(requestedCodec);
           shutdown();
           return false;

@@ -68,8 +68,13 @@ $out.osProductKey = [string]$pk
 
 # 2. Physical Disk SMART Telemetry (merge Get-PhysicalDisk + Get-Disk + Win32_DiskDrive so no drives are omitted)
 $smartList = @()
-$smartSeenIds = @{}
-$smartSeenSerials = @{}
+$normSerFn = {
+  param([string]$s)
+  if ([string]::IsNullOrWhiteSpace($s)) { return '' }
+  $n = ($s -replace '[^a-zA-Z0-9]', '').ToLower()
+  if ($n.Length -lt 5 -or $n -match '^[0f]+$') { return '' }
+  return $n
+}
 $wmiPredictByKey = @{}
 try {
   Get-CimInstance -Namespace root\\wmi -ClassName MSStorageDriver_FailurePredictStatus -ErrorAction SilentlyContinue | ForEach-Object {
@@ -78,6 +83,9 @@ try {
     }
   }
 } catch {}
+
+$physDisks = @()
+$physConsumed = @{}
 try {
   Get-PhysicalDisk -ErrorAction SilentlyContinue | ForEach-Object {
     $rel = $null
@@ -85,14 +93,17 @@ try {
     $szGb = 0.0
     try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
     $devIdStr = ([string]$_.DeviceId).Trim()
+    $uidStr = ([string]$_.UniqueId).Trim().ToLower()
     $serStr = ([string]$_.SerialNumber).Trim()
-    if ($devIdStr) { $smartSeenIds[$devIdStr] = $true }
-    if ($serStr) { $smartSeenSerials[$serStr.ToLower()] = $true }
-    $smartList += @{
+    $nSer = & $normSerFn $serStr
+    $physDisks += @{
       deviceId = $devIdStr
-      model = [string]$_.FriendlyName
+      uniqueId = $uidStr
+      model = ([string]$_.FriendlyName).Trim()
+      modelLow = ([string]$_.FriendlyName).Trim().ToLower()
       manufacturer = ([string]$_.Manufacturer).Trim()
       serialNumber = $serStr
+      normSerial = $nSer
       firmwareVersion = ([string]$_.FirmwareVersion).Trim()
       mediaType = [string]$_.MediaType
       busType = [string]$_.BusType
@@ -108,49 +119,138 @@ try {
     }
   }
 } catch {}
+
+$seenDiskNumbers = @{}
+$seenNormSerials = @{}
+$seenUniqueIds = @{}
+
+# Primary pass: enumerate every OS-visible disk via Get-Disk (avoids DeviceId vs Number collisions)
 try {
   Get-Disk -ErrorAction SilentlyContinue | ForEach-Object {
     $devIdStr = ([string]$_.Number).Trim()
+    $uidStr = ([string]$_.UniqueId).Trim().ToLower()
     $serStr = ([string]$_.SerialNumber).Trim()
-    if (($devIdStr -and $smartSeenIds.ContainsKey($devIdStr)) -or ($serStr -and $smartSeenSerials.ContainsKey($serStr.ToLower()))) { return }
+    $nSer = & $normSerFn $serStr
+    $modelStr = ([string]$_.FriendlyName).Trim()
+    $modelLow = $modelStr.ToLower()
     $szGb = 0.0
     try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
-    if ($devIdStr) { $smartSeenIds[$devIdStr] = $true }
-    if ($serStr) { $smartSeenSerials[$serStr.ToLower()] = $true }
+
+    # Match to Get-PhysicalDisk ONLY by UniqueId, normalized serial, or exact model+size
+    $matchedPd = $null
+    $matchedIdx = -1
+    for ($i = 0; $i -lt $physDisks.Count; $i++) {
+      if ($physConsumed.ContainsKey($i)) { continue }
+      $pd = $physDisks[$i]
+      if ($uidStr -and $pd.uniqueId -and $uidStr -eq $pd.uniqueId) { $matchedPd = $pd; $matchedIdx = $i; break }
+    }
+    if (-not $matchedPd -and $nSer) {
+      for ($i = 0; $i -lt $physDisks.Count; $i++) {
+        if ($physConsumed.ContainsKey($i)) { continue }
+        $pd = $physDisks[$i]
+        if ($pd.normSerial -and $nSer -eq $pd.normSerial) { $matchedPd = $pd; $matchedIdx = $i; break }
+      }
+    }
+    if (-not $matchedPd -and $modelLow) {
+      for ($i = 0; $i -lt $physDisks.Count; $i++) {
+        if ($physConsumed.ContainsKey($i)) { continue }
+        $pd = $physDisks[$i]
+        $tol = [math]::Max(5.0, $szGb * 0.03)
+        if ($pd.modelLow -eq $modelLow -and [math]::Abs($szGb - $pd.sizeGb) -le $tol) { $matchedPd = $pd; $matchedIdx = $i; break }
+      }
+    }
+    if ($matchedIdx -ge 0) { $physConsumed[$matchedIdx] = $true }
+
+    if ($devIdStr -ne '') { $seenDiskNumbers[$devIdStr] = $true }
+    if ($nSer) { $seenNormSerials[$nSer] = $true }
+    if ($uidStr) { $seenUniqueIds[$uidStr] = $true }
+
+    $mfg = ([string]$_.Manufacturer).Trim()
+    if (-not $mfg -and $matchedPd) { $mfg = $matchedPd.manufacturer }
+    $fw = ([string]$_.FirmwareVersion).Trim()
+    if (-not $fw -and $matchedPd) { $fw = $matchedPd.firmwareVersion }
+    $serOut = $serStr
+    if (-not $serOut -and $matchedPd) { $serOut = $matchedPd.serialNumber }
+    $healthOut = if ($_.HealthStatus) { [string]$_.HealthStatus } else { 'Healthy' }
+    if ($matchedPd -and $matchedPd.health -and $matchedPd.health -ne 'Healthy' -and $healthOut -eq 'Healthy') { $healthOut = $matchedPd.health }
+
     $smartList += @{
       deviceId = $devIdStr
-      model = ([string]$_.FriendlyName).Trim()
-      manufacturer = ([string]$_.Manufacturer).Trim()
-      serialNumber = $serStr
-      firmwareVersion = ([string]$_.FirmwareVersion).Trim()
-      mediaType = 'Unknown'
-      busType = [string]$_.BusType
-      health = if ($_.HealthStatus) { [string]$_.HealthStatus } else { 'Healthy' }
+      model = if ($modelStr) { $modelStr } elseif ($matchedPd) { $matchedPd.model } else { 'Disk' }
+      manufacturer = $mfg
+      serialNumber = $serOut
+      firmwareVersion = $fw
+      mediaType = if ($matchedPd -and $matchedPd.mediaType) { $matchedPd.mediaType } else { 'Unknown' }
+      busType = if ($_.BusType) { [string]$_.BusType } elseif ($matchedPd) { $matchedPd.busType } else { 'Unknown' }
+      health = $healthOut
       operationalStatus = (@($_.OperationalStatus) -join ', ')
       sizeGb = $szGb
-      spindleSpeed = $null
-      temperatureC = $null
-      wearPct = $null
-      powerOnHours = $null
-      readErrors = $null
-      writeErrors = $null
+      spindleSpeed = if ($matchedPd) { $matchedPd.spindleSpeed } else { $null }
+      temperatureC = if ($matchedPd) { $matchedPd.temperatureC } else { $null }
+      wearPct = if ($matchedPd) { $matchedPd.wearPct } else { $null }
+      powerOnHours = if ($matchedPd) { $matchedPd.powerOnHours } else { $null }
+      readErrors = if ($matchedPd) { $matchedPd.readErrors } else { $null }
+      writeErrors = if ($matchedPd) { $matchedPd.writeErrors } else { $null }
     }
   }
 } catch {}
+
+# Append any unconsumed physical disks (e.g., raw members of a Storage Pool)
+for ($i = 0; $i -lt $physDisks.Count; $i++) {
+  if ($physConsumed.ContainsKey($i)) { continue }
+  $pd = $physDisks[$i]
+  if ($pd.normSerial -and $seenNormSerials.ContainsKey($pd.normSerial)) { continue }
+  if ($pd.uniqueId -and $seenUniqueIds.ContainsKey($pd.uniqueId)) { continue }
+  if ($pd.normSerial) { $seenNormSerials[$pd.normSerial] = $true }
+  if ($pd.uniqueId) { $seenUniqueIds[$pd.uniqueId] = $true }
+  $smartList += @{
+    deviceId = $pd.deviceId
+    model = $pd.model
+    manufacturer = $pd.manufacturer
+    serialNumber = $pd.serialNumber
+    firmwareVersion = $pd.firmwareVersion
+    mediaType = $pd.mediaType
+    busType = $pd.busType
+    health = $pd.health
+    operationalStatus = $pd.operationalStatus
+    sizeGb = $pd.sizeGb
+    spindleSpeed = $pd.spindleSpeed
+    temperatureC = $pd.temperatureC
+    wearPct = $pd.wearPct
+    powerOnHours = $pd.powerOnHours
+    readErrors = $pd.readErrors
+    writeErrors = $pd.writeErrors
+  }
+}
+
+# Supplement from Win32_DiskDrive & apply MSStorageDriver_FailurePredictStatus alerts
 try {
   Get-CimInstance Win32_DiskDrive -ErrorAction SilentlyContinue | ForEach-Object {
     $devIdStr = ([string]$_.Index).Trim()
     $serStr = ([string]$_.SerialNumber).Trim()
-    if (($devIdStr -and $smartSeenIds.ContainsKey($devIdStr)) -or ($serStr -and $smartSeenSerials.ContainsKey($serStr.ToLower()))) { return }
-    $szGb = 0.0
-    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
-    $healthStr = if ($_.Status) { [string]$_.Status } else { 'OK' }
+    $nSer = & $normSerFn $serStr
+    $predictFail = $false
     if ($_.PNPDeviceID) {
       $pnpLow = ([string]$_.PNPDeviceID).ToLower()
       foreach ($k in $wmiPredictByKey.Keys) {
-        if ($k.Contains($pnpLow) -and $wmiPredictByKey[$k]) { $healthStr = 'Warning (SMART Predict Failure)'; break }
+        if ($k.Contains($pnpLow) -and $wmiPredictByKey[$k]) { $predictFail = $true; break }
       }
     }
+    if (($devIdStr -ne '' -and $seenDiskNumbers.ContainsKey($devIdStr)) -or ($nSer -and $seenNormSerials.ContainsKey($nSer))) {
+      if ($predictFail) {
+        foreach ($entry in $smartList) {
+          if (($devIdStr -ne '' -and $entry.deviceId -eq $devIdStr) -or ($nSer -and (& $normSerFn ([string]$entry.serialNumber)) -eq $nSer)) {
+            $entry.health = 'Warning (SMART Predict Failure)'
+          }
+        }
+      }
+      return
+    }
+    $szGb = 0.0
+    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
+    $healthStr = if ($predictFail) { 'Warning (SMART Predict Failure)' } elseif ($_.Status) { [string]$_.Status } else { 'OK' }
+    if ($devIdStr -ne '') { $seenDiskNumbers[$devIdStr] = $true }
+    if ($nSer) { $seenNormSerials[$nSer] = $true }
     $smartList += @{
       deviceId = $devIdStr
       model = ([string]$_.Model).Trim()
@@ -171,6 +271,37 @@ try {
     }
   }
 } catch {}
+
+# Supplement from Storage Spaces virtual disks not already listed
+try {
+  Get-VirtualDisk -ErrorAction SilentlyContinue | ForEach-Object {
+    $uidStr = ([string]$_.UniqueId).Trim().ToLower()
+    $vdName = ([string]$_.FriendlyName).Trim()
+    if ($uidStr -and $seenUniqueIds.ContainsKey($uidStr)) { return }
+    $szGb = 0.0
+    try { if ($_.Size) { $szGb = [math]::Round(([double]$_.Size / 1GB), 1) } } catch {}
+    if ($uidStr) { $seenUniqueIds[$uidStr] = $true }
+    $smartList += @{
+      deviceId = ''
+      model = if ($vdName) { $vdName } else { 'Storage Spaces Virtual Disk' }
+      manufacturer = 'Microsoft'
+      serialNumber = ''
+      firmwareVersion = ''
+      mediaType = 'Virtual'
+      busType = 'Spaces'
+      health = if ($_.HealthStatus) { [string]$_.HealthStatus } else { 'Healthy' }
+      operationalStatus = (@($_.OperationalStatus) -join ', ')
+      sizeGb = $szGb
+      spindleSpeed = $null
+      temperatureC = $null
+      wearPct = $null
+      powerOnHours = $null
+      readErrors = $null
+      writeErrors = $null
+    }
+  }
+} catch {}
+
 $smartList = @($smartList | Sort-Object { $n = 0; if ([int]::TryParse([string]$_.deviceId, [ref]$n)) { $n } else { 999 } })
 $out.smart = $smartList
 

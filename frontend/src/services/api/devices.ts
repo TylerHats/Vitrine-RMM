@@ -2022,19 +2022,24 @@ export interface TaskActivityItem {
     | 'patch'
     | 'device_condition'
     | 'scheduled_automation';
+  sourceLabel?: string;
   category: 'scripts' | 'updates' | 'patches' | 'backups' | 'compliance' | 'remote';
   kind?: TaskActivityKind;
   severity?: TaskActivitySeverity;
   action: string;
   status: 'scheduled' | 'pending' | 'running' | 'completed' | 'failed';
   rawStatus: string;
+  taskType?: string | null;
+  schedule?: string | null;
   deviceId: string | null;
   hostname: string | null;
   tenantId: string | null;
   tenantName: string | null;
   triggeredBy: string | null;
   createdAt: string;
+  startedAt?: string | null;
   completedAt: string | null;
+  durationMs?: number | null;
   output: string;
   exitCode: number | null;
 }
@@ -2050,6 +2055,7 @@ export interface TaskActivitySummary {
 }
 
 export async function fetchTaskActivity(params?: {
+  id?: string;
   category?: string;
   status?: string;
   tenantId?: string;
@@ -2058,6 +2064,7 @@ export async function fetchTaskActivity(params?: {
   limit?: number;
 }): Promise<{ items: TaskActivityItem[]; summary: TaskActivitySummary }> {
   const qs = new URLSearchParams();
+  if (params?.id) qs.set('id', params.id);
   if (params?.category && params.category !== 'all') qs.set('category', params.category);
   if (params?.status && params.status !== 'all') qs.set('status', params.status);
   if (params?.tenantId && params.tenantId !== 'all') qs.set('tenantId', params.tenantId);

@@ -3026,6 +3026,7 @@ fi
     const user = request.auth?.user;
     const isSuper = isSuperAdminRole(user?.role);
     const q = (request.query || {}) as {
+      id?: string;
       category?: string;
       status?: string;
       tenantId?: string;
@@ -3095,28 +3096,66 @@ fi
       }
     };
 
+    const requestedId = String(q.id || '').trim();
     const requestedCategory = String(q.category || 'all').toLowerCase();
     const requestedStatus = String(q.status || 'all').toLowerCase();
     const requestedDeviceId = String(q.deviceId || '').trim();
     const search = String(q.search || '').trim().toLowerCase();
     const limit = Math.max(1, Math.min(500, Number(q.limit) || 150));
 
+    const SOURCE_LABELS: Record<ActivitySource, string> = {
+      agent_task: 'Agent Task Queue',
+      script_execution: 'Script Execution',
+      software_deployment: 'Software Deployment',
+      remediation: 'Self-Healing Watchdog',
+      backup_job: 'Backup Job',
+      cis_scan: 'CIS Compliance Scan',
+      device_condition: 'Endpoint Condition',
+      patch: 'OS Patch Management',
+      system_update: 'Server / System Update',
+      scheduled_automation: 'Scheduled Automation'
+    };
+
+    const parseTimestampMs = (raw: string | null | undefined): number | null => {
+      if (!raw) return null;
+      const trimmed = String(raw).trim();
+      if (!trimmed) return null;
+      // Treat bare SQLite "YYYY-MM-DD HH:MM:SS" timestamps as UTC
+      const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(trimmed)
+        ? `${trimmed.replace(' ', 'T')}Z`
+        : trimmed;
+      const ms = Date.parse(normalized);
+      return Number.isFinite(ms) ? ms : null;
+    };
+
+    const computeDurationMs = (startRaw: string | null | undefined, endRaw: string | null | undefined): number | null => {
+      const s = parseTimestampMs(startRaw);
+      const e = parseTimestampMs(endRaw);
+      if (s === null || e === null || e < s) return null;
+      return Math.round(e - s);
+    };
+
     interface ActivityRow {
       id: string;
       source: ActivitySource;
+      sourceLabel: string;
       category: CategoryKey;
       kind: ActivityKind;
       severity: ActivitySeverity;
       action: string;
       status: StatusKey;
       rawStatus: string;
+      taskType: string | null;
+      schedule: string | null;
       deviceId: string | null;
       hostname: string | null;
       tenantId: string | null;
       tenantName: string | null;
       triggeredBy: string | null;
       createdAt: string;
+      startedAt: string | null;
       completedAt: string | null;
+      durationMs: number | null;
       output: string;
       exitCode: number | null;
     }
@@ -3249,7 +3288,7 @@ fi
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const rows = db
         .prepare(
-          `SELECT t.id, t.device_id, t.task_type, t.payload_json, t.created_by, t.status, t.exit_code, t.stdout, t.stderr, t.created_at, t.completed_at,
+          `SELECT t.id, t.device_id, t.task_type, t.payload_json, t.created_by, t.status, t.exit_code, t.stdout, t.stderr, t.created_at, t.dispatched_at, t.completed_at,
                   d.hostname, d.tenant_id, tn.name AS tenant_name
            FROM agent_tasks t
            LEFT JOIN devices d ON d.id = t.device_id
@@ -3262,23 +3301,30 @@ fi
       for (const r of rows) {
         const status = normalizeStatus(r.status);
         const desc = describeAgentTask(r.task_type, r.payload_json, status);
-        const combinedOut = [r.stdout, r.stderr].filter((v) => String(v || '').trim()).join('\n').slice(0, 4000);
+        const combinedOut = [r.stdout, r.stderr].filter((v) => String(v || '').trim()).join('\n').slice(0, 24000);
+        const startedAt = r.dispatched_at ? String(r.dispatched_at) : null;
+        const completedAt = r.completed_at ? String(r.completed_at) : null;
         items.push({
           id: `at-${r.id}`,
           source: 'agent_task',
+          sourceLabel: SOURCE_LABELS.agent_task,
           category: desc.category,
           kind: desc.kind,
           severity: desc.severity,
           action: desc.action,
           status,
           rawStatus: String(r.status || 'queued'),
+          taskType: r.task_type ? String(r.task_type) : null,
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: r.created_by ? String(r.created_by) : 'System / Agent Queue',
           createdAt: String(r.created_at || ''),
-          completedAt: r.completed_at ? String(r.completed_at) : null,
+          startedAt,
+          completedAt,
+          durationMs: computeDurationMs(startedAt || r.created_at, completedAt),
           output: combinedOut,
           exitCode: r.exit_code !== null && r.exit_code !== undefined ? Number(r.exit_code) : null
         });
@@ -3312,20 +3358,25 @@ fi
         items.push({
           id: `se-${r.id}`,
           source: 'script_execution',
+          sourceLabel: SOURCE_LABELS.script_execution,
           category: 'scripts',
           kind: 'script',
           severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
           action: `Script: ${String(r.script_name || 'Unnamed Script')}`,
           status,
           rawStatus: String(r.status || 'Completed'),
+          taskType: 'script',
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: r.triggered_by ? String(r.triggered_by) : null,
           createdAt: String(r.executed_at || ''),
+          startedAt: String(r.executed_at || ''),
           completedAt: String(r.executed_at || ''),
-          output: String(r.output || '').slice(0, 4000),
+          durationMs: null,
+          output: String(r.output || '').slice(0, 24000),
           exitCode: r.exit_code !== null && r.exit_code !== undefined ? Number(r.exit_code) : null
         });
       }
@@ -3357,23 +3408,29 @@ fi
         const status = normalizeStatus(r.status);
         const rawVerb = String(r.action || 'install').trim();
         const verb = rawVerb ? rawVerb.charAt(0).toUpperCase() + rawVerb.slice(1).toLowerCase() : 'Install';
+        const completedAt = r.completed_at ? String(r.completed_at) : null;
         items.push({
           id: `sd-${r.id}`,
           source: 'software_deployment',
+          sourceLabel: SOURCE_LABELS.software_deployment,
           category: 'patches',
           kind: 'software_deploy',
           severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
           action: `${verb} Software: ${String(r.package_name || 'Package')}`,
           status,
           rawStatus: String(r.status || 'queued'),
+          taskType: rawVerb.toLowerCase(),
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: r.triggered_by ? String(r.triggered_by) : null,
           createdAt: String(r.created_at || ''),
-          completedAt: r.completed_at ? String(r.completed_at) : null,
-          output: String(r.output || '').slice(0, 4000),
+          startedAt: String(r.created_at || ''),
+          completedAt,
+          durationMs: computeDurationMs(r.created_at, completedAt),
+          output: String(r.output || '').slice(0, 24000),
           exitCode: null
         });
       }
@@ -3406,20 +3463,25 @@ fi
         items.push({
           id: `rem-${r.id}`,
           source: 'remediation',
+          sourceLabel: SOURCE_LABELS.remediation,
           category: 'scripts',
           kind: 'remediation',
           severity: status === 'failed' ? 'high' : status === 'completed' ? 'success' : 'info',
           action: `Self-Healing: ${String(r.monitor_name || 'Monitor')}`,
           status,
           rawStatus: String(r.status || 'Success'),
+          taskType: 'remediation',
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: 'Self-Healing Watchdog',
           createdAt: String(r.executed_at || ''),
+          startedAt: String(r.executed_at || ''),
           completedAt: String(r.executed_at || ''),
-          output: String(r.output || '').slice(0, 4000),
+          durationMs: null,
+          output: String(r.output || '').slice(0, 24000),
           exitCode: null
         });
       }
@@ -3449,23 +3511,29 @@ fi
         .all(...params) as any[];
       for (const r of rows) {
         const status = normalizeStatus(r.status);
+        const durSec = Number(r.duration_sec || 0);
         items.push({
           id: `bj-${r.id}`,
           source: 'backup_job',
+          sourceLabel: SOURCE_LABELS.backup_job,
           category: 'backups',
           kind: 'backup',
           severity: status === 'failed' ? 'high' : status === 'completed' ? 'success' : 'info',
           action: `Backup (${String(r.engine || 'restic')})`,
           status,
           rawStatus: String(r.status || 'Completed'),
+          taskType: String(r.engine || 'backup'),
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: 'Backup Scheduler',
           createdAt: String(r.executed_at || ''),
+          startedAt: String(r.executed_at || ''),
           completedAt: String(r.executed_at || ''),
-          output: String(r.details || `${Number(r.size_gb || 0).toFixed(2)} GB in ${Number(r.duration_sec || 0)}s`).slice(0, 4000),
+          durationMs: durSec > 0 ? Math.round(durSec * 1000) : null,
+          output: String(r.details || `${Number(r.size_gb || 0).toFixed(2)} GB in ${durSec}s`).slice(0, 24000),
           exitCode: null
         });
       }
@@ -3483,7 +3551,7 @@ fi
       const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
       const rows = db
         .prepare(
-          `SELECT c.id, c.device_id, c.tenant_id, c.benchmark_id, c.status, c.score_pct, c.passed_checks, c.failed_checks, c.total_checks, c.triggered_by, c.started_at,
+          `SELECT c.id, c.device_id, c.tenant_id, c.benchmark_id, c.status, c.score_pct, c.passed_checks, c.failed_checks, c.total_checks, c.triggered_by, c.started_at, c.completed_at, c.error_message,
                   d.hostname, tn.name AS tenant_name
            FROM cis_scan_runs c
            LEFT JOIN devices d ON d.id = c.device_id
@@ -3501,25 +3569,35 @@ fi
         if (status === 'failed' || (score !== null && score < 50)) severity = 'high';
         else if (score !== null && score < 80) severity = 'warning';
         else if (status === 'completed') severity = 'success';
+        const completedAt = r.completed_at ? String(r.completed_at) : null;
+        const outParts = [
+          hasScore
+            ? `Score: ${Number(r.score_pct).toFixed(1)}% (${r.passed_checks}/${r.total_checks} passed, ${r.failed_checks} failed)`
+            : `Status: ${String(r.status || 'queued')}`
+        ];
+        if (r.error_message) outParts.push(String(r.error_message));
         items.push({
           id: `cis-${r.id}`,
           source: 'cis_scan',
+          sourceLabel: SOURCE_LABELS.cis_scan,
           category: 'compliance',
           kind: 'compliance',
           severity,
           action: `CIS Scan (${String(r.benchmark_id || 'benchmark')})`,
           status,
           rawStatus: String(r.status || 'queued'),
+          taskType: String(r.benchmark_id || 'cis_scan'),
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: r.triggered_by ? String(r.triggered_by) : null,
           createdAt: String(r.started_at || ''),
-          completedAt: null,
-          output: hasScore
-            ? `Score: ${Number(r.score_pct).toFixed(1)}% (${r.passed_checks}/${r.total_checks} passed, ${r.failed_checks} failed)`
-            : `Status: ${String(r.status || 'queued')}`,
+          startedAt: String(r.started_at || ''),
+          completedAt,
+          durationMs: computeDurationMs(r.started_at, completedAt),
+          output: outParts.join('\n').slice(0, 24000),
           exitCode: null
         });
       }
@@ -3555,19 +3633,24 @@ fi
         items.push({
           id: `cond-reboot-${r.id}`,
           source: 'device_condition',
+          sourceLabel: SOURCE_LABELS.device_condition,
           category: 'updates',
           kind: 'pending_reboot',
           severity: 'warning',
           action: 'Pending System Reboot',
           status: 'pending',
           rawStatus: 'pending_reboot',
+          taskType: 'pending_reboot',
+          schedule: null,
           deviceId: r.id,
           hostname: r.hostname || r.id,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: 'OS Watchdog',
           createdAt: String(r.pending_reboot_since || r.last_seen || r.enrolled_at || ''),
+          startedAt: null,
           completedAt: null,
+          durationMs: null,
           output: reasons.length > 0 ? reasons.join(', ') : 'Endpoint reported a pending reboot to complete updates.',
           exitCode: null
         });
@@ -3617,19 +3700,24 @@ fi
         items.push({
           id: `patch-${r.id}`,
           source: 'patch',
+          sourceLabel: SOURCE_LABELS.patch,
           category: 'patches',
           kind: 'os_patch',
           severity: mapPatchSeverity(r.severity, status),
           action: kb ? `${kb} — ${title}` : title,
           status,
           rawStatus: String(r.status || 'Pending'),
+          taskType: String(r.category || 'os_patch'),
+          schedule: null,
           deviceId: r.device_id || null,
           hostname: r.hostname || r.device_id || null,
           tenantId: r.tenant_id || null,
           tenantName: r.tenant_name || null,
           triggeredBy: 'Patch Manager',
           createdAt: String(r.release_date || ''),
+          startedAt: null,
           completedAt: status === 'completed' ? String(r.release_date || '') : null,
+          durationMs: null,
           output: `Category: ${String(r.category || 'Update')} • Severity: ${String(r.severity || 'Unknown')} • Status: ${String(r.status || 'Pending')}`,
           exitCode: null
         });
@@ -3672,22 +3760,28 @@ fi
           ];
           if (sa.next_run_at) outParts.push(`Next run: ${String(sa.next_run_at)}`);
           if (sa.last_status) outParts.push(`Last status: ${String(sa.last_status)}`);
+          const scheduleExpr = sa.cron_expression ? `${String(sa.trigger_type || 'cron')}: ${String(sa.cron_expression)}` : String(sa.trigger_type || 'cron');
           items.push({
             id: `sched-${sa.id}-${devRow.id}`,
             source: 'scheduled_automation',
+            sourceLabel: SOURCE_LABELS.scheduled_automation,
             category: 'scripts',
             kind: 'scheduled_script',
             severity: 'info',
             action: `Scheduled: ${String(sa.name || 'Automation')}`,
             status: 'scheduled',
             rawStatus: 'scheduled',
+            taskType: String(sa.trigger_type || 'cron'),
+            schedule: scheduleExpr,
             deviceId: devRow.id,
             hostname: devRow.hostname || devRow.id,
             tenantId: devRow.tenant_id || null,
             tenantName: devRow.tenant_name || null,
             triggeredBy: sa.created_by ? String(sa.created_by) : 'Scheduler',
             createdAt: String(sa.next_run_at || sa.created_at || ''),
+            startedAt: null,
             completedAt: null,
+            durationMs: null,
             output: outParts.join(' • '),
             exitCode: null
           });
@@ -3710,20 +3804,25 @@ fi
         items.push({
           id: `su-${r.id}`,
           source: 'system_update',
+          sourceLabel: SOURCE_LABELS.system_update,
           category: 'updates',
           kind: 'server_update',
           severity: status === 'failed' ? 'critical' : status === 'completed' ? 'success' : 'info',
           action: `Server Update (${String(r.channel || 'stable').toUpperCase()}): ${r.from_version} (${r.from_commit}) -> ${r.to_version} (${r.to_commit})`,
           status,
           rawStatus: String(r.status || 'completed'),
+          taskType: String(r.channel || 'stable'),
+          schedule: null,
           deviceId: null,
           hostname: 'Control Plane',
           tenantId: null,
           tenantName: 'Global',
           triggeredBy: 'Administrator',
           createdAt: String(r.executed_at || ''),
+          startedAt: String(r.executed_at || ''),
           completedAt: String(r.executed_at || ''),
-          output: String(r.error_log || `Channel: ${r.channel}`).slice(0, 4000),
+          durationMs: null,
+          output: String(r.error_log || `Channel: ${r.channel}`).slice(0, 24000),
           exitCode: null
         });
       }
@@ -3768,6 +3867,7 @@ fi
 
     const filtered = items
       .filter((item) => {
+        if (requestedId && item.id !== requestedId) return false;
         if (requestedCategory !== 'all' && item.category !== requestedCategory) return false;
         if (requestedStatus === 'active' && item.status !== 'pending' && item.status !== 'running') return false;
         if (requestedStatus === 'complete' && item.status !== 'completed' && item.status !== 'failed') return false;

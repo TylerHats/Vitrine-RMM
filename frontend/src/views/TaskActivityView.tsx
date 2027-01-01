@@ -3,7 +3,6 @@ import {
   ListChecks,
   RefreshCw,
   Search,
-  ChevronDown,
   ChevronRight
 } from 'lucide-react';
 import {
@@ -18,6 +17,7 @@ import {
   renderTaskSeverityPill,
   renderTaskStatusPill
 } from '../utils/taskActivityMeta.js';
+import { TaskDetailModal } from '../components/TaskDetailModal.js';
 
 const TASK_CATEGORIES = ['all', 'scripts', 'updates', 'patches', 'backups', 'compliance', 'remote'] as const;
 const TASK_STATUSES = ['all', 'scheduled', 'pending', 'running', 'completed', 'failed'] as const;
@@ -70,7 +70,7 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
   const [search, setSearch] = useState(initialSearch);
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [loading, setLoading] = useState(false);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [selectedTask, setSelectedTask] = useState<TaskActivityItem | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadActivity = useCallback(async () => {
@@ -222,101 +222,69 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
                 </tr>
               ) : (
                 items.map((item) => {
-                  const isOpen = expandedId === item.id;
                   const { Icon, label, palette } = getTaskKindMeta(item);
                   return (
-                    <React.Fragment key={item.id}>
-                      <tr>
-                        <td>
-                          {item.output ? (
-                            <button
-                              type="button"
-                              aria-label="Toggle task output"
-                              onClick={() => setExpandedId((prev) => (prev === item.id ? null : item.id))}
-                              style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: '0.15rem' }}
-                            >
-                              {isOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                            </button>
-                          ) : null}
-                        </td>
-                        <td>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
-                            {renderTaskStatusPill(item.status)}
-                            {renderTaskSeverityPill(item.severity, item.status)}
-                          </div>
-                        </td>
-                        <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{CATEGORY_LABELS[item.category] || item.category}</td>
-                        <td style={{ fontWeight: 500 }}>
-                          <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
-                            <span
-                              title={label}
-                              style={{
-                                width: '26px',
-                                height: '26px',
-                                minWidth: '26px',
-                                borderRadius: '6px',
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                background: palette.bg,
-                                border: `1px solid ${palette.border}`,
-                                color: palette.color
-                              }}
-                            >
-                              <Icon size={14} />
-                            </span>
-                            <span>{item.action}</span>
-                          </div>
-                        </td>
-                        <td>
-                          {item.deviceId && onSelectDevice ? (
-                            <button
-                              type="button"
-                              className="hover-underline"
-                              onClick={() => onSelectDevice(item.deviceId!)}
-                              style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', padding: 0, fontSize: 'inherit' }}
-                            >
-                              {item.hostname || item.deviceId}
-                            </button>
-                          ) : (
-                            <span>{item.hostname || '—'}</span>
-                          )}
-                        </td>
-                        <td style={{ color: 'var(--text-muted)' }}>{item.tenantName || '—'}</td>
-                        <td style={{ color: 'var(--text-muted)' }}>{item.triggeredBy || '—'}</td>
-                        <td style={{ color: 'var(--text-dim)', whiteSpace: 'nowrap', fontSize: '0.74rem' }}>
-                          {formatTaskTimestamp(item.createdAt)}
-                        </td>
-                      </tr>
-                      {isOpen && item.output && (
-                        <tr>
-                          <td colSpan={8} style={{ background: 'rgba(15, 23, 42, 0.55)', padding: '0.75rem 1rem' }}>
-                            <div style={{ fontSize: '0.72rem', color: 'var(--text-dim)', marginBottom: '0.35rem' }}>
-                              Source: <code>{item.source}</code> • Raw status: <code>{item.rawStatus}</code>
-                              {item.exitCode !== null ? (
-                                <>
-                                  {' '}• Exit code: <code>{item.exitCode}</code>
-                                </>
-                              ) : null}
-                            </div>
-                            <pre
-                              style={{
-                                margin: 0,
-                                whiteSpace: 'pre-wrap',
-                                wordBreak: 'break-word',
-                                fontFamily: 'var(--font-mono)',
-                                fontSize: '0.74rem',
-                                maxHeight: '240px',
-                                overflowY: 'auto',
-                                color: 'var(--text-main)'
-                              }}
-                            >
-                              {item.output}
-                            </pre>
-                          </td>
-                        </tr>
-                      )}
-                    </React.Fragment>
+                    <tr
+                      key={item.id}
+                      onClick={() => setSelectedTask(item)}
+                      title="Click to view full task details & logs"
+                      style={{ cursor: 'pointer' }}
+                    >
+                      <td style={{ color: 'var(--text-dim)' }}>
+                        <ChevronRight size={14} />
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', flexWrap: 'wrap' }}>
+                          {renderTaskStatusPill(item.status)}
+                          {renderTaskSeverityPill(item.severity, item.status)}
+                        </div>
+                      </td>
+                      <td style={{ color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>{CATEGORY_LABELS[item.category] || item.category}</td>
+                      <td style={{ fontWeight: 500 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '0.55rem' }}>
+                          <span
+                            title={label}
+                            style={{
+                              width: '26px',
+                              height: '26px',
+                              minWidth: '26px',
+                              borderRadius: '6px',
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              background: palette.bg,
+                              border: `1px solid ${palette.border}`,
+                              color: palette.color
+                            }}
+                          >
+                            <Icon size={14} />
+                          </span>
+                          <span>{item.action}</span>
+                        </div>
+                      </td>
+                      <td>
+                        {item.deviceId && onSelectDevice ? (
+                          <button
+                            type="button"
+                            className="hover-underline"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onSelectDevice(item.deviceId!);
+                            }}
+                            style={{ background: 'none', border: 'none', color: 'var(--primary)', cursor: 'pointer', padding: 0, fontSize: 'inherit' }}
+                          >
+                            {item.hostname || item.deviceId}
+                          </button>
+                        ) : (
+                          <span>{item.hostname || '—'}</span>
+                        )}
+                      </td>
+                      <td style={{ color: 'var(--text-muted)' }}>{item.tenantName || '—'}</td>
+                      <td style={{ color: 'var(--text-muted)' }}>{item.triggeredBy || '—'}</td>
+                      <td style={{ color: 'var(--text-dim)', whiteSpace: 'nowrap', fontSize: '0.74rem' }}>
+                        {formatTaskTimestamp(item.createdAt)}
+                      </td>
+                    </tr>
                   );
                 })
               )}
@@ -324,6 +292,14 @@ export const TaskActivityView: React.FC<TaskActivityViewProps> = ({
           </table>
         </div>
       </div>
+      <TaskDetailModal
+        task={selectedTask}
+        onClose={() => setSelectedTask(null)}
+        onSelectDevice={onSelectDevice}
+        onTaskUpdated={(updated) => {
+          setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+        }}
+      />
     </div>
   );
 };

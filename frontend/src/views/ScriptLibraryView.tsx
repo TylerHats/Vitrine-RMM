@@ -925,7 +925,7 @@ export const ScriptLibraryView: React.FC<ScriptLibraryViewProps> = ({ devices, c
               <span>{schedNotice}</span>
             </div>
           )}
-          <div className="glass-card" style={{ padding: 0 }}>
+          <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
             <div className="table-wrapper" style={{ border: 'none', borderRadius: 0 }}>
               <table className="glass-table">
                 <thead>

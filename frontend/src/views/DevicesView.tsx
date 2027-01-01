@@ -1624,7 +1624,7 @@ export const DevicesView: React.FC<DevicesViewProps> = ({
         })()}
 
       {/* Sortable Devices Table */}
-      <div className="glass-card" style={{ padding: 0 }}>
+      <div className="glass-card" style={{ padding: 0, overflow: 'hidden' }}>
         <div
           style={{
             padding: '1rem 1.35rem',

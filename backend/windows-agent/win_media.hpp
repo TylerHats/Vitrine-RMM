@@ -1407,6 +1407,40 @@ class WinMediaSessionManager {
     return false;
   }
 
+  struct GhostCombinedEnumCtx {
+    std::vector<HWND> renderHwnds;
+    std::vector<HWND> taskbarHwnds;
+  };
+
+  static BOOL CALLBACK collectGhostAllWindowsProc(HWND hwnd, LPARAM lParam) {
+    auto* ctx = reinterpret_cast<GhostCombinedEnumCtx*>(lParam);
+    if (!IsWindowVisible(hwnd)) return TRUE;
+    wchar_t cls[64]{};
+    GetClassNameW(hwnd, cls, 64);
+    if (isGhostIgnoredHelperClass(cls)) return TRUE;
+
+    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    bool isPopupOrMenu = isGhostPopupOrMenuClass(cls);
+    int tLen = GetWindowTextLengthW(hwnd);
+    bool iconic = (IsIconic(hwnd) != FALSE);
+
+    if ((!isPopupOrMenu || _wcsicmp(cls, L"#32770") == 0) &&
+        !(exStyle & WS_EX_TOOLWINDOW) &&
+        (tLen > 0 || iconic)) {
+      ctx->taskbarHwnds.push_back(hwnd);
+    }
+
+    if (!iconic) {
+      if (!(exStyle & WS_EX_TOOLWINDOW) || isPopupOrMenu || tLen > 0) {
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc) && rc.right > rc.left && rc.bottom > rc.top) {
+          ctx->renderHwnds.push_back(hwnd);
+        }
+      }
+    }
+    return TRUE;
+  }
+
   static BOOL CALLBACK collectGhostTaskbarProc(HWND hwnd, LPARAM lParam) {
     auto* ctx = reinterpret_cast<GhostEnumCtx*>(lParam);
     if (!IsWindowVisible(hwnd)) return TRUE;
@@ -2630,6 +2664,9 @@ class WinMediaSessionManager {
     std::vector<uint8_t> dxgiBuf;
     bool dxgiDisabled = false;
     int dxgiFailStreak = 0;
+    uint64_t nextCaptureUs = 0;
+    int lastPacedFps = 0;
+    uint64_t lastGhostWinJsonTick = 0;
 
     while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0 &&
            ((hDirectPipeUp != INVALID_HANDLE_VALUE) ? (InterlockedCompareExchange(&pipeClosedFlag, 0, 0) == 0)
@@ -2916,8 +2953,8 @@ class WinMediaSessionManager {
         int outW = (curMaxWidth >= 1920) ? 1920 : 1280;
         int outH = (curMaxWidth >= 1920) ? 1080 : 720;
         if (ensureDib(outW, outH)) {
-          GhostEnumCtx taskbarCtx{};
-          EnumDesktopWindows(hGhostDesk, collectGhostTaskbarProc, reinterpret_cast<LPARAM>(&taskbarCtx));
+          GhostCombinedEnumCtx combinedCtx{};
+          EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&combinedCtx));
 
           if (!winActions.empty()) {
             for (const auto& act : winActions) {
@@ -2925,7 +2962,7 @@ class WinMediaSessionManager {
               if (!targetPtr) continue;
               HWND targetHwnd = reinterpret_cast<HWND>(targetPtr);
               bool belongsToGhost = false;
-              for (HWND th : taskbarCtx.hwnds) {
+              for (HWND th : combinedCtx.taskbarHwnds) {
                 if (th == targetHwnd) { belongsToGhost = true; break; }
               }
               if (!belongsToGhost || !IsWindow(targetHwnd)) continue;
@@ -2948,39 +2985,41 @@ class WinMediaSessionManager {
             }
           }
 
-          GhostEnumCtx gctx{};
-          EnumDesktopWindows(hGhostDesk, collectGhostWindowProc, reinterpret_cast<LPARAM>(&gctx));
-
           bool hadNonMoveInput = ghostLaunchedAny || !winActions.empty();
           for (const auto& ev : evs) {
             if (ev.kind != "mouse_move") hadNonMoveInput = true;
-            applyGhostInput(ev, gctx.hwnds, outW, outH, prevCanvasW, prevCanvasH);
+            applyGhostInput(ev, combinedCtx.renderHwnds, outW, outH, prevCanvasW, prevCanvasH);
           }
 
           if (hadNonMoveInput) {
             // Re-collect only when click/key/combo/launch/window action may have changed Z-order or rects
-            gctx.hwnds.clear();
-            EnumDesktopWindows(hGhostDesk, collectGhostWindowProc, reinterpret_cast<LPARAM>(&gctx));
-            taskbarCtx.hwnds.clear();
-            EnumDesktopWindows(hGhostDesk, collectGhostTaskbarProc, reinterpret_cast<LPARAM>(&taskbarCtx));
+            combinedCtx.renderHwnds.clear();
+            combinedCtx.taskbarHwnds.clear();
+            EnumDesktopWindows(hGhostDesk, collectGhostAllWindowsProc, reinterpret_cast<LPARAM>(&combinedCtx));
           }
 
-          if ((!ghostActiveTopHwnd || !IsWindow(ghostActiveTopHwnd) || IsIconic(ghostActiveTopHwnd)) && !gctx.hwnds.empty()) {
-            ghostActiveTopHwnd = gctx.hwnds.front();
+          auto& gctxHwnds = combinedCtx.renderHwnds;
+          auto& taskbarHwnds = combinedCtx.taskbarHwnds;
+
+          if ((!ghostActiveTopHwnd || !IsWindow(ghostActiveTopHwnd) || IsIconic(ghostActiveTopHwnd)) && !gctxHwnds.empty()) {
+            ghostActiveTopHwnd = gctxHwnds.front();
           }
 
-          std::string curWinJson = serializeGhostTaskbarWindows(taskbarCtx.hwnds);
-          if (curWinJson != lastGhostWindowsJson) {
-            lastGhostWindowsJson = std::move(curWinJson);
-            postStatus(
-                activeSessionId, "active",
-                "Isolated Win32 Ghost Desktop active (CreateDesktopW)",
-                ghostTag, "", -2, lastGhostWindowsJson);
+          if (hadNonMoveInput || lastGhostWinJsonTick == 0 || (loopStart - lastGhostWinJsonTick) >= 150ULL) {
+            lastGhostWinJsonTick = loopStart;
+            std::string curWinJson = serializeGhostTaskbarWindows(taskbarHwnds);
+            if (curWinJson != lastGhostWindowsJson) {
+              lastGhostWindowsJson = std::move(curWinJson);
+              postStatus(
+                  activeSessionId, "active",
+                  "Isolated Win32 Ghost Desktop active (CreateDesktopW)",
+                  ghostTag, "", -2, lastGhostWindowsJson);
+            }
           }
 
           int maxR = outW;
           int maxB = outH;
-          for (HWND hw : gctx.hwnds) {
+          for (HWND hw : gctxHwnds) {
             RECT wrc{};
             if (!GetWindowRect(hw, &wrc)) continue;
             if (wrc.right > maxR && wrc.right <= 3840) maxR = wrc.right;
@@ -3002,8 +3041,8 @@ class WinMediaSessionManager {
           if (ghostBgBrush) FillRect(targetDc, &bgRc, ghostBgBrush);
 
           // Composite windows back-to-front using reusable scratch DC/bitmap & cached brush
-          for (int idx = static_cast<int>(gctx.hwnds.size()) - 1; idx >= 0; --idx) {
-            HWND hw = gctx.hwnds[idx];
+          for (int idx = static_cast<int>(gctxHwnds.size()) - 1; idx >= 0; --idx) {
+            HWND hw = gctxHwnds[idx];
             RECT wrc{};
             if (!GetWindowRect(hw, &wrc)) continue;
             int ww = wrc.right - wrc.left;
@@ -3011,11 +3050,10 @@ class WinMediaSessionManager {
             if (ww <= 0 || wh <= 0 || ww > 4096 || wh > 4096) continue;
             if (!ensureGhostScratch(ww, wh)) continue;
 
-            RECT clearRc{ 0, 0, ww, wh };
-            if (ghostBgBrush) FillRect(ghostWdc, &clearRc, ghostBgBrush);
-
             if (!PrintWindow(hw, ghostWdc, PW_RENDERFULLCONTENT)) {
               if (!PrintWindow(hw, ghostWdc, 0)) {
+                RECT clearRc{ 0, 0, ww, wh };
+                if (ghostBgBrush) FillRect(ghostWdc, &clearRc, ghostBgBrush);
                 DWORD_PTR prRes = 0;
                 SendMessageTimeoutW(
                     hw, WM_PRINT, reinterpret_cast<WPARAM>(ghostWdc),
@@ -3047,13 +3085,22 @@ class WinMediaSessionManager {
 
       int fps = static_cast<int>(InterlockedCompareExchange(&targetFps, 0, 0));
       uint64_t frameUs = 1000000ULL / static_cast<uint64_t>(std::max(2, fps));
-      uint64_t nextCaptureUs = loopStartUs + frameUs;
+      if (nextCaptureUs == 0 || fps != lastPacedFps) {
+        nextCaptureUs = loopStartUs + frameUs;
+        lastPacedFps = fps;
+      } else {
+        nextCaptureUs += frameUs;
+        uint64_t nowCheck = nowMonotonicUs();
+        if (nowCheck > nextCaptureUs + frameUs * 2ULL) {
+          nextCaptureUs = nowCheck + frameUs;
+        }
+      }
       while (InterlockedCompareExchange(&stopFlag, 0, 0) == 0) {
         uint64_t nowU = nowMonotonicUs();
         if (nowU >= nextCaptureUs) break;
         uint64_t remUs = nextCaptureUs - nowU;
-        if (remUs > 1800ULL) {
-          sleepInterruptible(static_cast<DWORD>((remUs - 1000ULL) / 1000ULL));
+        if (remUs > 2500ULL) {
+          sleepInterruptible(static_cast<DWORD>((remUs - 2000ULL) / 1000ULL));
         } else {
           SwitchToThread();
         }

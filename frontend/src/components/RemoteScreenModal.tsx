@@ -248,6 +248,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const [activeCodecHw, setActiveCodecHw] = useState<boolean>(false);
   const [liveFps, setLiveFps] = useState<number>(0);
   const [codecPreference, setCodecPreference] = useState<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>(initCodecPref);
+  const [decoderAccel, setDecoderAccel] = useState<'auto' | 'prefer-software' | 'prefer-hardware'>(() => {
+    try {
+      const saved = localStorage.getItem('vitrine_remote_decoder_accel');
+      if (saved === 'prefer-software' || saved === 'prefer-hardware' || saved === 'auto') {
+        return saved;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return 'auto';
+  });
   const [browserCodecs, setBrowserCodecs] = useState<Array<'h264' | 'vp9' | 'av1'>>([]);
   const [availableSessionCodecs, setAvailableSessionCodecs] = useState<Array<'h264' | 'vp9' | 'av1' | 'jpeg'>>(['jpeg']);
   const [showRemoteCursor, setShowRemoteCursor] = useState<boolean>(initShowRemoteCursor);
@@ -269,6 +280,8 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const initialQualityRef = useRef({ maxWidth: initMaxW, quality: initQualLvl, fps: initFps, lockFps: initLockFps });
   const fpsWindowCountRef = useRef<number>(0);
   const codecPrefRef = useRef<'auto' | 'h264' | 'vp9' | 'av1' | 'jpeg'>(initCodecPref);
+  const decoderAccelRef = useRef<'auto' | 'prefer-software' | 'prefer-hardware'>(decoderAccel);
+  const resetDecoderRef = useRef<(() => void) | null>(null);
   const browserCodecListRef = useRef<Array<'h264' | 'vp9' | 'av1'>>([]);
   const browserCodecDetailsRef = useRef<Array<{ codec: 'h264' | 'vp9' | 'av1'; hw: boolean }>>([]);
   const showRemoteCursorRef = useRef<boolean>(initShowRemoteCursor);
@@ -1314,6 +1327,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     let waitingForKeyframe = true;
     let decoderFailed = false;
     let decoderDim = { w: 0, h: 0 };
+    let pendingVideoFrame: VideoFrame | null = null;
+    let heldDrawnFrame: VideoFrame | null = null;
+    let pendingVideoMeta: { dw: number; dh: number; codecLabel: 'h264' | 'vp9' | 'av1'; isHw: boolean } | null = null;
+    let videoRafId: number | null = null;
     let chosenH264Codec: string | null = null;
     let chosenVp9Codec: string | null = null;
     let chosenAv1Codec: string | null = null;
@@ -1345,7 +1362,89 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       return null;
     };
 
+    const resolveDecoderHardwareAccel = (): HardwareAcceleration => {
+      const pref = decoderAccelRef.current;
+      if (pref === 'prefer-software' || pref === 'prefer-hardware') return pref;
+      const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+      const isDesktopLinux = /Linux/i.test(ua) && !/Android/i.test(ua);
+      return isDesktopLinux ? 'prefer-software' : 'prefer-hardware';
+    };
+
+    const releaseQueuedFrames = () => {
+      if (videoRafId !== null) {
+        cancelAnimationFrame(videoRafId);
+        videoRafId = null;
+      }
+      if (pendingVideoFrame) {
+        try { pendingVideoFrame.close(); } catch { /* already closed */ }
+        pendingVideoFrame = null;
+      }
+      if (heldDrawnFrame) {
+        try { heldDrawnFrame.close(); } catch { /* already closed */ }
+        heldDrawnFrame = null;
+      }
+      pendingVideoMeta = null;
+    };
+
+    const presentPendingFrame = () => {
+      videoRafId = null;
+      if (cancelled) {
+        releaseQueuedFrames();
+        return;
+      }
+      const frame = pendingVideoFrame;
+      const meta = pendingVideoMeta;
+      pendingVideoFrame = null;
+      pendingVideoMeta = null;
+      if (!frame || !meta) {
+        if (frame) {
+          try { frame.close(); } catch { /* already closed */ }
+        }
+        return;
+      }
+      try {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (canvas.width !== meta.dw || canvas.height !== meta.dh) {
+            canvas.width = meta.dw;
+            canvas.height = meta.dh;
+          }
+          const ctx = canvas.getContext('2d');
+          if (ctx) ctx.drawImage(frame, 0, 0, meta.dw, meta.dh);
+        }
+        nativeFramesRef.current += 1;
+        fpsWindowCountRef.current += 1;
+        const frameCount = nativeFramesRef.current;
+        setActiveCodec(meta.codecLabel);
+        setActiveCodecHw(meta.isHw);
+        setNativeStreamState((prev) => {
+          if (
+            prev.key === streamKey &&
+            prev.wsState === 'live' &&
+            prev.w === meta.dw &&
+            prev.h === meta.dh &&
+            prev.frames > 0
+          ) {
+            return prev;
+          }
+          const base =
+            prev.key === streamKey
+              ? prev
+              : { key: streamKey, wsState: 'live' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
+          return { ...base, wsState: 'live', w: meta.dw, h: meta.dh, frames: frameCount };
+        });
+      } finally {
+        // Hold the drawn frame open until the NEXT rAF so Chromium's deferred
+        // Skia GPU draw queue never collides with DMA-BUF surface recycling.
+        if (heldDrawnFrame) {
+          try { heldDrawnFrame.close(); } catch { /* already closed */ }
+        }
+        heldDrawnFrame = frame;
+      }
+    };
+
     const closeVideoDecoder = () => {
+      releaseQueuedFrames();
       if (videoDecoder) {
         try {
           if (videoDecoder.state !== 'closed') videoDecoder.close();
@@ -1359,6 +1458,17 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       activeDecoderCodecName = null;
       waitingForKeyframe = true;
       decoderDim = { w: 0, h: 0 };
+    };
+    resetDecoderRef.current = () => {
+      decoderFailed = false;
+      closeVideoDecoder();
+      try {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'request_keyframe' }));
+        }
+      } catch {
+        // Ignore keyframe request error during decoder switch
+      }
     };
 
     const fallbackToJpeg = () => {
@@ -1400,8 +1510,13 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
       }
 
       if (globalH264Allowed && typeof VideoDecoder !== 'undefined' && typeof VideoDecoder.isConfigSupported === 'function') {
+        const preferredAccel = resolveDecoderHardwareAccel();
+        const accelCandidates: HardwareAcceleration[] =
+          preferredAccel === 'prefer-software'
+            ? ['prefer-software', 'no-preference', 'prefer-hardware']
+            : ['prefer-hardware', 'no-preference', 'prefer-software'];
         const probeCodec = async (candidates: string[]): Promise<{ codec: string; hw: boolean } | null> => {
-          for (const accel of ['prefer-hardware', 'no-preference'] as const) {
+          for (const accel of accelCandidates) {
             for (const candidate of candidates) {
               try {
                 const sup = await VideoDecoder.isConfigSupported({
@@ -1767,50 +1882,29 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 const decCodecLabel = pktCodecName;
                 videoDecoder = new VideoDecoder({
                   output: (frame) => {
-                    try {
-                      if (cancelled) return;
-                      // Drop any late/reordered frame older than the last rendered frame
-                      // (prevents 1-2s time-jump rubberbanding on drivers that emit B-frames).
-                      const fTs = frame.timestamp;
-                      if (lastDecodedTsUs >= 0 && fTs >= 0 && fTs < lastDecodedTsUs && lastDecodedTsUs - fTs < 30_000_000) {
-                        return;
-                      }
-                      lastDecodedTsUs = fTs;
-                      const dw = frame.displayWidth || w;
-                      const dh = frame.displayHeight || h;
-                      frameDimRef.current = { w: dw, h: dh };
-                      const canvas = canvasRef.current;
-                      if (canvas) {
-                        if (canvas.width !== dw || canvas.height !== dh) {
-                          canvas.width = dw;
-                          canvas.height = dh;
-                        }
-                        const ctx = canvas.getContext('2d');
-                        if (ctx) ctx.drawImage(frame, 0, 0, dw, dh);
-                      }
-                      nativeFramesRef.current += 1;
-                      fpsWindowCountRef.current += 1;
-                      const frameCount = nativeFramesRef.current;
-                      setActiveCodec(decCodecLabel);
-                      setActiveCodecHw(currentFrameHw);
-                      setNativeStreamState((prev) => {
-                        if (
-                          prev.key === streamKey &&
-                          prev.wsState === 'live' &&
-                          prev.w === dw &&
-                          prev.h === dh &&
-                          prev.frames > 0
-                        ) {
-                          return prev;
-                        }
-                        const base =
-                          prev.key === streamKey
-                            ? prev
-                            : { key: streamKey, wsState: 'live' as const, statusMsg: '', w: 1280, h: 720, frames: 0 };
-                        return { ...base, wsState: 'live', w: dw, h: dh, frames: frameCount };
-                      });
-                    } finally {
-                      frame.close();
+                    if (cancelled) {
+                      try { frame.close(); } catch { /* already closed */ }
+                      return;
+                    }
+                    // Drop any late/reordered frame older than the last rendered frame
+                    // (prevents 1-2s time-jump rubberbanding on drivers that emit B-frames).
+                    const fTs = frame.timestamp;
+                    if (lastDecodedTsUs >= 0 && fTs >= 0 && fTs < lastDecodedTsUs && lastDecodedTsUs - fTs < 30_000_000) {
+                      try { frame.close(); } catch { /* already closed */ }
+                      return;
+                    }
+                    lastDecodedTsUs = fTs;
+                    const dw = frame.displayWidth || w;
+                    const dh = frame.displayHeight || h;
+                    frameDimRef.current = { w: dw, h: dh };
+                    // Coalesce to the single newest decoded frame and draw inside requestAnimationFrame
+                    if (pendingVideoFrame) {
+                      try { pendingVideoFrame.close(); } catch { /* already closed */ }
+                    }
+                    pendingVideoFrame = frame;
+                    pendingVideoMeta = { dw, dh, codecLabel: decCodecLabel, isHw: currentFrameHw };
+                    if (videoRafId === null) {
+                      videoRafId = requestAnimationFrame(presentPendingFrame);
                     }
                   },
                   error: () => {
@@ -1830,21 +1924,29 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                 decoderDim.h !== h ||
                 (spsCodec && spsCodec !== configuredCodec)
               ) {
+                const desiredAccel = resolveDecoderHardwareAccel();
                 try {
                   videoDecoder.configure({
                     codec: targetCodec,
-                    optimizeForLatency: true
+                    optimizeForLatency: true,
+                    hardwareAcceleration: desiredAccel
                   });
                   configuredCodec = targetCodec;
                 } catch {
                   if (spsCodec && fallbackCodecStr && spsCodec !== fallbackCodecStr) {
                     videoDecoder.configure({
                       codec: fallbackCodecStr,
-                      optimizeForLatency: true
+                      optimizeForLatency: true,
+                      hardwareAcceleration: desiredAccel
                     });
                     configuredCodec = fallbackCodecStr;
                   } else {
-                    throw new Error(`${pktCodecName} decoder configure failed`);
+                    videoDecoder.configure({
+                      codec: fallbackCodecStr,
+                      optimizeForLatency: true,
+                      hardwareAcceleration: 'no-preference'
+                    });
+                    configuredCodec = fallbackCodecStr;
                   }
                 }
                 decoderConfigured = true;
@@ -1993,6 +2095,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
     return () => {
       cancelled = true;
       if (pingTimer !== null) window.clearInterval(pingTimer);
+      resetDecoderRef.current = null;
       mediaWsRef.current = null;
       closeVideoDecoder();
       if (ws) {
@@ -2796,6 +2899,32 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                               H.264 (Lowest Latency)
                             </option>
                             <option value="jpeg">Force JPEG</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="form-label" style={{ fontSize: '0.68rem', marginBottom: '0.2rem' }}>Browser Video Decoder</label>
+                          <select
+                            id="remote-decoder-accel-select"
+                            className="glass-select"
+                            style={{ padding: '0.3rem 0.5rem', fontSize: '0.75rem' }}
+                            value={decoderAccel}
+                            onChange={(e) => {
+                              const raw = e.target.value;
+                              const nextAccel: 'auto' | 'prefer-software' | 'prefer-hardware' =
+                                raw === 'prefer-software' || raw === 'prefer-hardware' ? raw : 'auto';
+                              setDecoderAccel(nextAccel);
+                              decoderAccelRef.current = nextAccel;
+                              try {
+                                localStorage.setItem('vitrine_remote_decoder_accel', nextAccel);
+                              } catch {
+                                // Ignore storage errors
+                              }
+                              resetDecoderRef.current?.();
+                            }}
+                          >
+                            <option value="auto">Auto (SW on Linux, HW on Win/Mac)</option>
+                            <option value="prefer-software">Software (Tear-Free / Low Latency)</option>
+                            <option value="prefer-hardware">Hardware (GPU)</option>
                           </select>
                         </div>
                         <div>

@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
-  ChevronDown,
   ChevronRight,
   ExternalLink,
   ListChecks,
@@ -17,6 +16,7 @@ import {
   renderTaskSeverityPill,
   renderTaskStatusPill
 } from '../utils/taskActivityMeta.js';
+import { TaskDetailModal } from './TaskDetailModal.js';
 
 interface DeviceTasksOverviewCardProps {
   deviceId: string;
@@ -74,7 +74,7 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterKey>('all');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [selectedTask, setSelectedTask] = useState<TaskActivityItem | null>(null);
 
   const loadTasks = useCallback(
     async (silent = false) => {
@@ -200,14 +200,23 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
 
   const renderTaskRow = (item: TaskActivityItem) => {
     const { Icon, label, palette } = getTaskKindMeta(item);
-    const hasOutput = Boolean(item.output && item.output.trim());
-    const isExpanded = expandedId === item.id;
     return (
       <div
         key={item.id}
+        role="button"
+        tabIndex={0}
+        onClick={() => setSelectedTask(item)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setSelectedTask(item);
+          }
+        }}
+        title="Click to view full task details & logs"
         style={{
           flexShrink: 0,
           borderRadius: '8px',
+          cursor: 'pointer',
           background: 'var(--surface-panel-muted)',
           border: `1px solid ${
             item.status === 'failed' || item.severity === 'critical'
@@ -218,7 +227,8 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
                   ? 'rgba(245, 158, 11, 0.3)'
                   : 'var(--glass-border)'
           }`,
-          overflow: 'hidden'
+          overflow: 'hidden',
+          transition: 'border-color 0.15s ease, background 0.15s ease'
         }}
       >
         <div
@@ -273,51 +283,9 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.4rem', flexShrink: 0 }}>
             {renderTaskSeverityPill(item.severity, item.status)}
             {renderTaskStatusPill(item.status)}
-            {hasOutput && (
-              <button
-                type="button"
-                aria-label={isExpanded ? 'Hide task details' : 'Show task details'}
-                onClick={() => setExpandedId((prev) => (prev === item.id ? null : item.id))}
-                className="btn-glass btn-icon"
-                style={{ width: '24px', height: '24px', padding: 0 }}
-              >
-                {isExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-              </button>
-            )}
+            <ChevronRight size={14} color="var(--text-dim)" />
           </div>
         </div>
-        {isExpanded && hasOutput && (
-          <div
-            style={{
-              borderTop: '1px solid var(--glass-border)',
-              background: 'rgba(15, 23, 42, 0.55)',
-              padding: '0.6rem 0.85rem'
-            }}
-          >
-            <div style={{ fontSize: '0.7rem', color: 'var(--text-dim)', marginBottom: '0.3rem' }}>
-              Source: <code>{item.source}</code> • Status: <code>{item.rawStatus}</code>
-              {item.exitCode !== null ? (
-                <>
-                  {' '}• Exit code: <code>{item.exitCode}</code>
-                </>
-              ) : null}
-            </div>
-            <pre
-              style={{
-                margin: 0,
-                whiteSpace: 'pre-wrap',
-                wordBreak: 'break-word',
-                fontFamily: 'var(--font-mono)',
-                fontSize: '0.72rem',
-                maxHeight: '180px',
-                overflowY: 'auto',
-                color: 'var(--text-main)'
-              }}
-            >
-              {item.output}
-            </pre>
-          </div>
-        )}
       </div>
     );
   };
@@ -551,6 +519,13 @@ export const DeviceTasksOverviewCard: React.FC<DeviceTasksOverviewCardProps> = (
           </div>
         )}
       </div>
+      <TaskDetailModal
+        task={selectedTask}
+        onClose={() => setSelectedTask(null)}
+        onTaskUpdated={(updated) => {
+          setItems((prev) => prev.map((it) => (it.id === updated.id ? updated : it)));
+        }}
+      />
     </div>
   );
 };
