@@ -886,10 +886,19 @@ export function registerPoliciesAndPatchesRoutes(server: FastifyInstance): void 
     }
 
     const savedRow = db.prepare('SELECT * FROM policies WHERE id = ?').get(id) as any;
-    const trayPushCount = agentSocketHub.broadcastTrayConfigForScope({
+    let trayPushCount = agentSocketHub.broadcastTrayConfigForScope({
       tier: updated.tier,
       targetId: updated.target_id || null
     });
+    if (
+      String(existing.tier || '') !== String(updated.tier || '') ||
+      String(existing.target_id || '') !== String(updated.target_id || '')
+    ) {
+      trayPushCount += agentSocketHub.broadcastTrayConfigForScope({
+        tier: existing.tier || 'global',
+        targetId: existing.target_id || null
+      });
+    }
     return {
       success: true,
       policy: formatPolicyRowForResponse(savedRow),

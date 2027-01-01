@@ -12,6 +12,18 @@ const PCI_VENDORS: Record<string, string> = {
   '0x14E4': 'Broadcom'
 };
 
+export const DEVICE_ROLE_OPTIONS = [
+  'Desktop',
+  'Laptop',
+  'Server',
+  'Domain Controller',
+  'Hypervisor',
+  'Virtual Machine',
+  'Virtual Server',
+  'Workstation',
+  'QuickSupport'
+] as const;
+
 export function parseFieldOptions(raw?: string | null): string[] {
   if (!raw) return [];
   const trimmed = raw.trim();

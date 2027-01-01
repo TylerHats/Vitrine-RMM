@@ -51,6 +51,7 @@ interface DeviceDetailHeaderProps {
   isManualRole: boolean;
   savingRole: boolean;
   onRoleChange: (val: string) => void;
+  currentSiteName?: string;
   onBack: () => void;
   onOpenRemote: (device: Device, isGhost: boolean) => void;
   onOpenBgTools: (device: Device, initialTab?: string) => void;
@@ -106,18 +107,6 @@ interface DeviceDetailHeaderProps {
   onToggleMaintenance: () => void;
 }
 
-const DEVICE_ROLE_OPTIONS = [
-  'Desktop',
-  'Laptop',
-  'Server',
-  'Domain Controller',
-  'Hypervisor',
-  'Virtual Machine',
-  'Virtual Server',
-  'Workstation',
-  'QuickSupport'
-] as const;
-
 export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   device,
   deviceStatus,
@@ -132,9 +121,8 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
   onChangeMaintenanceDuration,
   currentRole,
   isManualRole,
-  savingRole,
-  onRoleChange,
   onBack,
+  currentSiteName,
   onOpenRemote,
   onOpenBgTools,
   onOpenLaps,
@@ -303,35 +291,26 @@ export const DeviceDetailHeader: React.FC<DeviceDetailHeaderProps> = ({
               }}
             >
               <span>
-                {device.tenant_name || 'Unassigned Client'} • {device.site_name || 'Unassigned Site'} • IP:{' '}
-                {device.ip_address} • Role:
+                {device.tenant_name || 'Unassigned Client'} • {currentSiteName || device.site_name || 'Unassigned Site'} • IP:{' '}
+                {device.ip_address}
               </span>
-              {canMutate ? (
-                <select
-                  className="glass-select"
-                  value={currentRole}
-                  disabled={savingRole}
-                  onChange={(e) => onRoleChange(e.target.value)}
-                  title={
-                    isManualRole
-                      ? 'Manually assigned role (select Re-detect Auto to revert)'
-                      : 'Auto-detected device role'
-                  }
-                  style={{ fontSize: '0.76rem', padding: '0.18rem 0.45rem', minHeight: 'auto', width: 'auto' }}
-                >
-                  {!(DEVICE_ROLE_OPTIONS as readonly string[]).includes(currentRole) && (
-                    <option value={currentRole}>{currentRole}</option>
-                  )}
-                  {DEVICE_ROLE_OPTIONS.map((roleOpt) => (
-                    <option key={roleOpt} value={roleOpt}>
-                      {roleOpt}
-                    </option>
-                  ))}
-                  <option value="auto">Auto-Detect (Reset)</option>
-                </select>
-              ) : (
-                <span style={{ fontWeight: 600, color: 'var(--text-main)' }}>{currentRole}</span>
-              )}
+              <span
+                className="status-pill"
+                title={
+                  isManualRole
+                    ? 'Manually assigned role — change Site or Role in the Attributes & Fields tab'
+                    : 'Auto-detected device role — change Site or Role in the Attributes & Fields tab'
+                }
+                style={{
+                  fontSize: '0.7rem',
+                  padding: '0.12rem 0.5rem',
+                  background: 'rgba(56, 189, 248, 0.1)',
+                  border: '1px solid rgba(56, 189, 248, 0.28)',
+                  color: 'var(--text-main)'
+                }}
+              >
+                {currentRole}
+              </span>
             </div>
           </div>
         </div>

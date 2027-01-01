@@ -1489,6 +1489,9 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                   >
                     <FolderTree size={14} /> {procTreeMode ? 'Tree View Active' : 'Tree View'}
                   </button>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-dim)' }} title="CPU usage is normalized to total system CPU across all logical cores (0–100%, matching Task Manager).">
+                    CPU % = total system (0–100%)
+                  </span>
                 </div>
                 <button className="btn-glass" onClick={loadProcesses} disabled={loadingProcs}>
                   <RefreshCw size={14} className={loadingProcs ? 'spin' : ''} /> {loadingProcs ? 'Loading...' : 'Refresh'}
@@ -1502,7 +1505,7 @@ export const BackgroundToolsModal: React.FC<BackgroundToolsModalProps> = ({
                       <th>PID {procTreeMode ? '/ PPID' : ''}</th>
                       <th>Process Name</th>
                       <th>User Account</th>
-                      <th>CPU %</th>
+                      <th title="Normalized % of total system CPU across all cores (0–100%, matching Task Manager)">CPU % (Total)</th>
                       <th>RAM (MB)</th>
                       <th>{procTreeMode ? 'Command Line' : 'Threads'}</th>
                       <th>Actions</th>

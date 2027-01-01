@@ -148,6 +148,18 @@ $evalSmartHealth = {
     if ($w -ge 90) { $level = 'critical'; $reasons += "Critical wear (\${w}% used)" }
     elseif ($w -ge 75) { if ($level -eq 'healthy') { $level = 'warning' }; $reasons += "High wear (\${w}% used)" }
   }
+  if ($entry.criticalWarning -ne $null -and [int]$entry.criticalWarning -ne 0) {
+    $level = 'critical'
+    $reasons += "NVMe critical warning (0x$(([int]$entry.criticalWarning).ToString('X2')))"
+  }
+  if ($entry.mediaErrors -ne $null -and [long]$entry.mediaErrors -gt 0) {
+    if ($level -eq 'healthy') { $level = 'warning' }
+    $reasons += "$($entry.mediaErrors) NVMe media errors"
+  }
+  if ($entry.availableSparePct -ne $null -and $entry.availableSpareThresholdPct -ne $null -and [int]$entry.availableSparePct -le [int]$entry.availableSpareThresholdPct) {
+    $level = 'critical'
+    $reasons += "Available spare low ($($entry.availableSparePct)% <= $($entry.availableSpareThresholdPct)%)"
+  }
   $entry.healthLevel = $level
   $entry.healthReasons = @($reasons)
   if ($level -eq 'critical' -and $rawH -notmatch 'predict|fail|unhealth|crit') { $entry.health = 'Critical' }
@@ -392,6 +404,77 @@ try {
       reallocatedSectors = $null
       pendingSectors = $null
       uncorrectableSectors = $null
+    }
+  }
+} catch {}
+
+# Native NVMe Controller SMART Log Page 0x02 (exact PercentageUsed, TBW, Available Spare & POH)
+try {
+  $nvmeTargets = @($smartList | Where-Object { ([string]$_.busType) -match 'NVMe' -and ([string]$_.deviceId) -match '^\\d+$' })
+  if ($nvmeTargets.Count -gt 0) {
+    if (-not ('VitrineNvmeSmart' -as [type])) {
+      Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class VitrineNvmeSmart {
+  [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+  private static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sa, uint disp, uint flags, IntPtr tmpl);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  private static extern bool DeviceIoControl(SafeFileHandle h, uint code, byte[] inBuf, int inLen, byte[] outBuf, int outLen, out int ret, IntPtr ov);
+  private static ulong ReadU64(byte[] b, int o) { return BitConverter.ToUInt64(b, o); }
+  public static string QueryJson(int diskNum) {
+    using (var h = CreateFile(@"\\\\.\\PhysicalDrive" + diskNum, 0xC0000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero)) {
+      if (h.IsInvalid) return null;
+      const int headerSz = 48; // STORAGE_PROPERTY_QUERY (8) + STORAGE_PROTOCOL_SPECIFIC_DATA (40)
+      const int logSz = 512;
+      byte[] buf = new byte[headerSz + logSz];
+      BitConverter.GetBytes(49).CopyTo(buf, 0);          // StorageDeviceProtocolSpecificProperty
+      BitConverter.GetBytes(0).CopyTo(buf, 4);           // PropertyStandardQuery
+      BitConverter.GetBytes(3).CopyTo(buf, 8);           // ProtocolTypeNvme
+      BitConverter.GetBytes(2).CopyTo(buf, 12);          // NVMeDataTypeLogPage
+      BitConverter.GetBytes(0x02).CopyTo(buf, 16);       // Log Page 0x02 (SMART / Health)
+      BitConverter.GetBytes(0).CopyTo(buf, 20);          // SubValue
+      BitConverter.GetBytes(40).CopyTo(buf, 24);         // ProtocolDataOffset from ProtocolSpecificData start
+      BitConverter.GetBytes(logSz).CopyTo(buf, 28);      // ProtocolDataLength
+      int ret = 0;
+      if (!DeviceIoControl(h, 0x002D1400u, buf, buf.Length, buf, buf.Length, out ret, IntPtr.Zero)) return null;
+      int off = 8 + BitConverter.ToInt32(buf, 24);
+      if (off < headerSz || off + 192 > buf.Length) return null;
+      int critWarn = buf[off + 0];
+      int tempK = BitConverter.ToUInt16(buf, off + 1);
+      int tempC = (tempK > 273 && tempK < 400) ? (tempK - 273) : 0;
+      int spare = buf[off + 3];
+      int spareThresh = buf[off + 4];
+      int pctUsed = buf[off + 5];
+      double readTb = (ReadU64(buf, off + 32) * 512000.0) / 1e12;
+      double writeTb = (ReadU64(buf, off + 48) * 512000.0) / 1e12;
+      ulong poh = ReadU64(buf, off + 128);
+      ulong mediaErr = ReadU64(buf, off + 160);
+      return string.Format(System.Globalization.CultureInfo.InvariantCulture,
+        "{{\\"crit\\":{0},\\"tempC\\":{1},\\"spare\\":{2},\\"spareThresh\\":{3},\\"wear\\":{4},\\"readTb\\":{5:F3},\\"writeTb\\":{6:F3},\\"poh\\":{7},\\"mediaErr\\":{8}}}",
+        critWarn, tempC, spare, spareThresh, pctUsed, readTb, writeTb, poh, mediaErr);
+    }
+  }
+}
+"@ -ErrorAction SilentlyContinue
+    }
+    foreach ($ne in $nvmeTargets) {
+      try {
+        $j = [VitrineNvmeSmart]::QueryJson([int]$ne.deviceId)
+        if ($j) {
+          $nv = $j | ConvertFrom-Json
+          if ($nv.wear -ne $null -and [int]$nv.wear -ge 0 -and [int]$nv.wear -le 100) { $ne.wearPct = [int]$nv.wear }
+          if ($nv.tempC -gt 0 -and $nv.tempC -lt 120) { $ne.temperatureC = [int]$nv.tempC }
+          if ($nv.poh -gt 0) { $ne.powerOnHours = [long]$nv.poh }
+          if ($nv.writeTb -ge 0) { $ne.dataWrittenTb = [math]::Round([double]$nv.writeTb, 2) }
+          if ($nv.readTb -ge 0) { $ne.dataReadTb = [math]::Round([double]$nv.readTb, 2) }
+          if ($nv.spare -ge 0 -and $nv.spare -le 100) { $ne.availableSparePct = [int]$nv.spare }
+          if ($nv.spareThresh -ge 0 -and $nv.spareThresh -le 100) { $ne.availableSpareThresholdPct = [int]$nv.spareThresh }
+          $ne.mediaErrors = [long]$nv.mediaErr
+          $ne.criticalWarning = [int]$nv.crit
+        }
+      } catch {}
     }
   }
 } catch {}

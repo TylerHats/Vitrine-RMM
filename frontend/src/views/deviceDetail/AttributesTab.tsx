@@ -1,7 +1,7 @@
 import React from 'react';
-import { Eye, EyeOff, Save } from 'lucide-react';
-import type { CustomFieldDefinition } from '../../types/index.js';
-import { parseFieldOptions } from './helpers.js';
+import { Eye, EyeOff, MapPin, Save, ShieldCheck } from 'lucide-react';
+import type { CustomFieldDefinition, Site } from '../../types/index.js';
+import { DEVICE_ROLE_OPTIONS, parseFieldOptions } from './helpers.js';
 
 interface AttributesTabProps {
   customFields: CustomFieldDefinition[];
@@ -14,6 +14,15 @@ interface AttributesTabProps {
   fieldsSavedNotice: boolean;
   fieldsErrorNotice: string | null;
   onSaveCustomFields: () => void;
+  currentRole?: string;
+  isManualRole?: boolean;
+  savingRole?: boolean;
+  onRoleChange?: (val: string) => void;
+  currentSiteId?: string;
+  availableSites?: Site[];
+  savingSite?: boolean;
+  onSiteChange?: (siteId: string) => void;
+  siteRoleNotice?: string | null;
 }
 
 export const AttributesTab: React.FC<AttributesTabProps> = ({
@@ -24,10 +33,94 @@ export const AttributesTab: React.FC<AttributesTabProps> = ({
   onToggleRevealSecretField,
   canMutate,
   savingFields,
-  onSaveCustomFields
+  onSaveCustomFields,
+  currentRole = 'Workstation',
+  isManualRole = false,
+  savingRole = false,
+  onRoleChange,
+  currentSiteId = '',
+  availableSites = [],
+  savingSite = false,
+  onSiteChange,
+  siteRoleNotice = null
 }) => {
   return (
-    <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
+    <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.5rem' }}>
+          <div>
+            <h3 style={{ fontSize: '1.08rem', fontWeight: 600 }}>Device Classification &amp; Site Assignment</h3>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
+              Assign this endpoint to a client site and manage its policy role. Changes save immediately and push live tray/policy updates.
+            </span>
+          </div>
+          {siteRoleNotice && (
+            <span style={{ fontSize: '0.76rem', color: siteRoleNotice.startsWith('⚠') ? 'var(--accent-danger)' : 'var(--accent-success)' }}>
+              {siteRoleNotice}
+            </span>
+          )}
+        </div>
+
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: '1.25rem' }}>
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+              <MapPin size={14} color="var(--primary)" /> Client Site
+            </label>
+            <select
+              className="glass-select"
+              value={currentSiteId}
+              disabled={!canMutate || savingSite || !onSiteChange}
+              onChange={(e) => onSiteChange?.(e.target.value)}
+            >
+              <option value="">Unassigned (Client Root)</option>
+              {availableSites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}{s.subnet ? ` (${s.subnet})` : ''}
+                </option>
+              ))}
+            </select>
+            <span style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.25rem', display: 'block' }}>
+              {savingSite
+                ? 'Saving site assignment...'
+                : availableSites.length === 0
+                  ? 'No sites configured for this client yet (manage sites in Settings → Users & Clients).'
+                  : 'Controls site-level policy inheritance and network grouping.'}
+            </span>
+          </div>
+
+          <div className="form-group" style={{ marginBottom: 0 }}>
+            <label className="form-label" style={{ display: 'flex', alignItems: 'center', gap: '0.35rem' }}>
+              <ShieldCheck size={14} color="var(--primary)" /> Device Role
+              <span className="status-pill" style={{ fontSize: '0.6rem', marginLeft: '0.25rem' }}>
+                {isManualRole ? 'Manual' : 'Auto'}
+              </span>
+            </label>
+            <select
+              className="glass-select"
+              value={currentRole}
+              disabled={!canMutate || savingRole || !onRoleChange}
+              onChange={(e) => onRoleChange?.(e.target.value)}
+            >
+              {!(DEVICE_ROLE_OPTIONS as readonly string[]).includes(currentRole) && (
+                <option value={currentRole}>{currentRole}</option>
+              )}
+              {DEVICE_ROLE_OPTIONS.map((roleOpt) => (
+                <option key={roleOpt} value={roleOpt}>
+                  {roleOpt}
+                </option>
+              ))}
+              {isManualRole && <option value="auto">Auto-Detect (Reset)</option>}
+            </select>
+            <span style={{ fontSize: '0.71rem', color: 'var(--text-dim)', marginTop: '0.25rem', display: 'block' }}>
+              {savingRole
+                ? 'Updating device role...'
+                : 'Controls role-based policy overrides and unattended consent behavior.'}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div className="glass-card" style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
         <div>
           <h3 style={{ fontSize: '1.15rem', fontWeight: 600 }}>Custom Attributes &amp; Inventory Parameters</h3>
@@ -136,6 +229,7 @@ export const AttributesTab: React.FC<AttributesTabProps> = ({
             </div>
           );
         })}
+      </div>
       </div>
     </div>
   );

@@ -45,18 +45,34 @@ $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
-$owners = @{}
+$cores = [Math]::Max(1, [Environment]::ProcessorCount)
+$t1 = @{}
+Get-Process | ForEach-Object { try { if ($_.TotalProcessorTime) { $t1[$_.Id] = $_.TotalProcessorTime.TotalSeconds } } catch {} }
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+Start-Sleep -Milliseconds 350
+$elapsed = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds)
+$cpuMap = @{}
+Get-Process | ForEach-Object {
+  try {
+    if ($t1.ContainsKey($_.Id) -and $_.TotalProcessorTime) {
+      $d = $_.TotalProcessorTime.TotalSeconds - $t1[$_.Id]
+      if ($d -gt 0) { $cpuMap[[int]$_.Id] = [math]::Min(100.0, [math]::Round(($d / ($elapsed * $cores)) * 100.0, 1)) }
+    }
+  } catch {}
+}
 $procs = Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | ForEach-Object {
   $own = ''
   try { $o = Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue; if ($o.User) { $own = ($o.Domain + '\\' + $o.User).Trim('\\') } } catch {}
+  $pidInt = [int]$_.ProcessId
+  $cpuPct = if ($cpuMap.ContainsKey($pidInt)) { [double]$cpuMap[$pidInt] } else { 0.0 }
   [PSCustomObject]@{
-    pid = [int]$_.ProcessId
+    pid = $pidInt
     ppid = [int]$_.ParentProcessId
     name = [string]$_.Name
     user = $own
     memoryMb = [math]::Round(($_.WorkingSetSize / 1MB), 1)
     threads = [int]$_.ThreadCount
-    cpu = 0
+    cpu = $cpuPct
     commandLine = [string]($_.CommandLine)
   }
 }
@@ -71,6 +87,7 @@ Write-Output '__VITRINE_END__'
 
   const pyCmd = `python3 - <<'PY'
 import json, os, subprocess
+cores = max(1, os.cpu_count() or 1)
 out = subprocess.check_output(['ps', '-axo', 'pid,ppid,user,pcpu,rss,args'], text=True, stderr=subprocess.DEVNULL)
 rows = []
 for line in out.splitlines()[1:]:
@@ -84,7 +101,7 @@ for line in out.splitlines()[1:]:
       'pid': int(parts[0]),
       'ppid': int(parts[1]),
       'user': parts[2],
-      'cpu': float(parts[3]),
+      'cpu': round(min(100.0, float(parts[3]) / cores), 1),
       'memoryMb': round(int(parts[4]) / 1024.0, 1),
       'threads': 1,
       'name': proc_name,

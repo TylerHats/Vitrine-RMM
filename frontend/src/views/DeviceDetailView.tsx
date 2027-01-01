@@ -88,6 +88,8 @@ import {
   triggerWarrantyLookup,
   uninstallDeviceSoftware,
   updateDeviceRole,
+  updateDeviceSite,
+  fetchTenants,
   updateManualWarranty,
   upgradeDeviceSoftware,
   wakeDeviceOnLan
@@ -378,10 +380,33 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const hardwareDetails = hardwareState.data;
   const loadingHardware = !hardwareState.loaded;
 
-  // Role state
+  // Role & Site state
   const [currentRole, setCurrentRole] = useState<string>(device.device_role || 'Workstation');
   const [isManualRole, setIsManualRole] = useState<boolean>(Boolean(device.device_role_manual));
   const [savingRole, setSavingRole] = useState(false);
+  const [siteOverride, setSiteOverride] = useState<{ deviceId: string; siteId: string; siteName: string } | null>(null);
+  const currentSiteId = siteOverride?.deviceId === device.id ? siteOverride.siteId : (device.site_id || '');
+  const currentSiteName = siteOverride?.deviceId === device.id ? siteOverride.siteName : (device.site_name || '');
+  const [availableSitesByTenant, setAvailableSitesByTenant] = useState<{ tenantId: string; sites: import('../types/index.js').Site[] }>({ tenantId: '', sites: [] });
+  const availableSites = device.tenant_id && availableSitesByTenant.tenantId === device.tenant_id ? availableSitesByTenant.sites : [];
+  const [savingSite, setSavingSite] = useState(false);
+  const [siteRoleNotice, setSiteRoleNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const tid = device.tenant_id;
+    if (!tid) return;
+    fetchTenants()
+      .then((list) => {
+        if (cancelled) return;
+        const tenant = list.find((t) => t.id === tid);
+        setAvailableSitesByTenant({ tenantId: tid, sites: Array.isArray(tenant?.sites) ? tenant.sites : [] });
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [device.tenant_id]);
 
   // Technician Notes, Recordings, Backups, Security & ITFlow state
   const [notes, setNotes] = useState<DeviceNote[]>([]);
@@ -976,6 +1001,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
   const handleRoleChange = async (val: string) => {
     if (savingRole) return;
     setSavingRole(true);
+    setSiteRoleNotice(null);
     try {
       const res = await updateDeviceRole(
         device.id,
@@ -984,12 +1010,31 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
       if (res.success) {
         setCurrentRole(res.device_role);
         setIsManualRole(Boolean(res.device_role_manual));
+        setSiteRoleNotice(`✓ Role updated to ${res.device_role}.`);
         onRefreshFleetRef.current?.();
       }
     } catch {
-      // Ignore transient role update failure
+      setSiteRoleNotice('⚠ Failed to update device role.');
     } finally {
       setSavingRole(false);
+    }
+  };
+
+  const handleSiteChange = async (nextSiteId: string) => {
+    if (savingSite) return;
+    setSavingSite(true);
+    setSiteRoleNotice(null);
+    try {
+      const res = await updateDeviceSite(device.id, nextSiteId || null);
+      if (res.success) {
+        setSiteOverride({ deviceId: device.id, siteId: res.site_id || '', siteName: res.site_name || '' });
+        setSiteRoleNotice(`✓ Site updated to ${res.site_name || 'Unassigned (Client Root)'}.`);
+        onRefreshFleetRef.current?.();
+      }
+    } catch {
+      setSiteRoleNotice('⚠ Failed to update client site assignment.');
+    } finally {
+      setSavingSite(false);
     }
   };
 
@@ -2195,6 +2240,7 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
         isManualRole={isManualRole}
         savingRole={savingRole}
         onRoleChange={handleRoleChange}
+        currentSiteName={currentSiteName}
         onBack={onBack}
         onOpenRemote={onOpenRemote}
         onOpenBgTools={onOpenBgTools}
@@ -2535,6 +2581,15 @@ const DeviceDetailViewInner: React.FC<DeviceDetailViewProps> = ({
             fieldsSavedNotice={fieldsSavedNotice}
             fieldsErrorNotice={fieldsErrorNotice}
             onSaveCustomFields={handleSaveCustomFields}
+            currentRole={currentRole}
+            isManualRole={isManualRole}
+            savingRole={savingRole}
+            onRoleChange={handleRoleChange}
+            currentSiteId={currentSiteId}
+            availableSites={availableSites}
+            savingSite={savingSite}
+            onSiteChange={handleSiteChange}
+            siteRoleNotice={siteRoleNotice}
           />
         )}
 

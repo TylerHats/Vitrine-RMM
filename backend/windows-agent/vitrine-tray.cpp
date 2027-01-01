@@ -116,6 +116,8 @@ struct TrayState {
   std::string supportPhone;
   std::string supportEmail;
   bool trayEnabled = true;
+  bool iconAdded = false;
+  std::string lastCfgRaw;
   bool allowSelfSigned = false;
   std::vector<TrayMenuEntry> menuItems;
   std::vector<ActivePopupMenuItem> activePopupItems;
@@ -364,6 +366,7 @@ static void applyTrayConfig(bool forceAddIcon) {
   std::wstring cfgPath = joinPath(selfDir, L"companion-config.json");
   std::string raw = readTextFile(cfgPath);
   if (raw.empty()) raw = readEmbeddedConfigJson();
+  g_tray->lastCfgRaw = raw;
 
   JsonVal cfg;
   if (parseJson(raw, cfg)) {
@@ -495,10 +498,14 @@ static void applyTrayConfig(bool forceAddIcon) {
   wcsncpy(g_tray->nid.szTip, wTip.c_str(), 127);
 
   if (g_tray->trayEnabled) {
-    if (forceAddIcon) Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
-    else if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray->nid)) Shell_NotifyIconW(NIM_ADD, &g_tray->nid);
+    if (forceAddIcon || !g_tray->iconAdded) {
+      g_tray->iconAdded = (Shell_NotifyIconW(NIM_ADD, &g_tray->nid) != FALSE);
+    } else if (!Shell_NotifyIconW(NIM_MODIFY, &g_tray->nid)) {
+      g_tray->iconAdded = (Shell_NotifyIconW(NIM_ADD, &g_tray->nid) != FALSE);
+    }
   } else {
     Shell_NotifyIconW(NIM_DELETE, &g_tray->nid);
+    g_tray->iconAdded = false;
   }
 }
 
@@ -3418,10 +3425,19 @@ static LRESULT CALLBACK mainWndProc(HWND hWnd, UINT msg, WPARAM wp, LPARAM lp) {
         std::wstring cfgPath = joinPath(selfDir, L"companion-config.json");
         WIN32_FILE_ATTRIBUTE_DATA fad{};
         if (GetFileAttributesExW(cfgPath.c_str(), GetFileExInfoStandard, &fad)) {
-          if (CompareFileTime(&fad.ftLastWriteTime, &g_tray->cfgMtime) != 0 || fad.nFileSizeLow != g_tray->cfgSize) {
+          bool metaChanged = CompareFileTime(&fad.ftLastWriteTime, &g_tray->cfgMtime) != 0 ||
+                             fad.nFileSizeLow != g_tray->cfgSize;
+          if (metaChanged) {
             g_tray->cfgMtime = fad.ftLastWriteTime;
             g_tray->cfgSize = fad.nFileSizeLow;
             applyTrayConfig(false);
+          } else {
+            std::string curRaw = readTextFile(cfgPath);
+            if (!curRaw.empty() && curRaw != g_tray->lastCfgRaw) {
+              g_tray->cfgMtime = fad.ftLastWriteTime;
+              g_tray->cfgSize = fad.nFileSizeLow;
+              applyTrayConfig(false);
+            }
           }
         }
         pollTrayInboxFiles(selfDir);

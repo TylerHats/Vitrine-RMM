@@ -1413,6 +1413,7 @@ export interface AgentSlotsOverview {
   deploymentMode: 'docker' | 'bare_metal';
   dockerAgentUpdatesSupported: boolean;
   serverVersion: string;
+  serverChannel?: 'stable' | 'alpha';
   serverCommit?: string;
   minSupportedAgentVersion: string;
   upstreamSource: 'github_live' | 'none';

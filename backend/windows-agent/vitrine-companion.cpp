@@ -2667,6 +2667,15 @@ static bool applyCheckinResponsePayload(
         grantUsersReadExecAcl(cfgPath);
       cfg = std::move(nextCfg);
     }
+    if (!trayPaths.isQs && cfg.getBool("TrayEnabled", true)) {
+      DWORD activeSess = WTSGetActiveConsoleSessionId();
+      if (activeSess != 0xFFFFFFFF && activeSess != 0 && !isWinTrayRunningInSession(activeSess)) {
+        std::wstring trayExe = joinPath(selfDir, L"vitrine-tray.exe");
+        if (fileExists(trayExe)) {
+          launchTrayInUserSession(trayExe, selfDir);
+        }
+      }
+    }
   }
 
   const JsonVal *chats = rJson.get("unreadChats");

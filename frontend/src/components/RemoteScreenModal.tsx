@@ -289,6 +289,7 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
   const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
   const mouseMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressedModifiersRef = useRef<Set<string>>(new Set());
+  const interceptedPasteKeyRef = useRef<boolean>(false);
   const popoutHandoffRef = useRef<boolean>(false);
   const qualityBtnRef = useRef<HTMLButtonElement | null>(null);
   const keysBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -3755,6 +3756,68 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                       });
                       return;
                     }
+                    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'v') {
+                      if (navigator.clipboard?.readText) {
+                        interceptedPasteKeyRef.current = true;
+                        for (const modKey of ['Control', 'Meta', 'OS']) {
+                          if (pressedModifiersRef.current.has(modKey)) {
+                            pressedModifiersRef.current.delete(modKey);
+                            sendMediaControl({
+                              type: 'media_input',
+                              event: 'key_up',
+                              key: modKey,
+                              code: modKey === 'Control' ? 'ControlLeft' : 'MetaLeft',
+                              ctrl: false,
+                              alt: e.altKey,
+                              shift: e.shiftKey,
+                              meta: false
+                            });
+                          }
+                        }
+                        navigator.clipboard
+                          .readText()
+                          .then((clip) => {
+                            if (clip && clip.length > 0) {
+                              const safeClip = clip.slice(0, 8192);
+                              sendMediaControl({
+                                type: 'media_input',
+                                event: 'text_input',
+                                text: safeClip
+                              });
+                              showTransientBanner(
+                                `Auto-typed clipboard (${safeClip.length} char${safeClip.length === 1 ? '' : 's'})`
+                              );
+                            } else {
+                              sendMediaControl({
+                                type: 'media_input',
+                                event: 'key_tap',
+                                key: 'v',
+                                code: 'KeyV',
+                                keyCode: 86,
+                                ctrl: true,
+                                alt: false,
+                                shift: false,
+                                meta: false
+                              });
+                            }
+                          })
+                          .catch(() => {
+                            sendMediaControl({
+                              type: 'media_input',
+                              event: 'key_tap',
+                              key: 'v',
+                              code: 'KeyV',
+                              keyCode: 86,
+                              ctrl: true,
+                              alt: false,
+                              shift: false,
+                              meta: false
+                            });
+                            showTransientBanner('Clipboard blocked by browser — forwarded Ctrl+V instead.');
+                          });
+                        return;
+                      }
+                    }
                     if (!e.ctrlKey && !e.altKey && !e.metaKey) {
                       // Atomic key_tap prevents network jitter from sticking a key down & triggering remote OS auto-repeat
                       sendMediaControl({
@@ -3785,6 +3848,10 @@ export const RemoteScreenModal: React.FC<RemoteScreenModalProps> = ({
                   onKeyUp={(e) => {
                     if (isReadOnlyMode) return;
                     e.preventDefault();
+                    if (interceptedPasteKeyRef.current && e.key.toLowerCase() === 'v') {
+                      interceptedPasteKeyRef.current = false;
+                      return;
+                    }
                     const isModifier =
                       e.key === 'Shift' ||
                       e.key === 'Control' ||

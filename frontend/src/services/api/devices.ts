@@ -979,6 +979,21 @@ export async function updateDeviceRole(
   });
 }
 
+export async function updateDeviceSite(
+  deviceId: string,
+  siteId: string | null
+): Promise<{
+  success: boolean;
+  site_id: string | null;
+  site_name: string | null;
+  device?: Device;
+}> {
+  return requestJson(`/devices/${encodeURIComponent(deviceId)}/site`, {
+    method: 'PATCH',
+    body: JSON.stringify({ site_id: siteId })
+  });
+}
+
 export async function fetchAmtStatus(): Promise<{
   mps: {
     moduleEnabled: boolean;

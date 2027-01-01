@@ -693,6 +693,9 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                       /ssd|nvme|sn\d{3}/i.test(driveTitle);
                     const rawWearPct = readNum(sd, 'wearPct');
                     const wearPct = isFlashDrive && rawWearPct != null && rawWearPct >= 0 && rawWearPct <= 100 ? rawWearPct : null;
+                    const dataWrittenTb = readNum(sd, 'dataWrittenTb');
+                    const dataReadTb = readNum(sd, 'dataReadTb');
+                    const availSparePct = readNum(sd, 'availableSparePct');
 
                     const reportedReasons = Array.isArray(sd.healthReasons)
                       ? sd.healthReasons.map((r) => String(r || '').trim()).filter(Boolean)
@@ -808,10 +811,26 @@ export const HardwareTab: React.FC<HardwareTabProps> = ({
                             .join(' • ') || 'Reported via OS SMART provider'}
                           {wearPct != null && (
                             <span
-                              title="NAND flash endurance consumed (0% = minimal wear, 100% = rated endurance reached)"
+                              title="NVMe PercentageUsed / NAND endurance consumed (integer % of rated TBW; drives below 1% rated writes report 0%)"
                               style={{ marginLeft: '0.35rem', color: wearPct >= 90 ? '#f87171' : wearPct >= 75 ? '#fbbf24' : 'var(--text-dim)' }}
                             >
                               • Wear Used: {wearPct}%
+                            </span>
+                          )}
+                          {dataWrittenTb != null && dataWrittenTb > 0 && (
+                            <span
+                              title={dataReadTb != null && dataReadTb > 0 ? `Lifetime Host Writes: ${dataWrittenTb.toFixed(2)} TB • Host Reads: ${dataReadTb.toFixed(2)} TB` : `Lifetime Host Writes (TBW): ${dataWrittenTb.toFixed(2)} TB`}
+                              style={{ marginLeft: '0.35rem', color: 'var(--text-dim)' }}
+                            >
+                              • TBW: {dataWrittenTb.toFixed(2)} TB
+                            </span>
+                          )}
+                          {availSparePct != null && availSparePct >= 0 && availSparePct <= 100 && (
+                            <span
+                              title="NVMe controller available spare capacity remaining"
+                              style={{ marginLeft: '0.35rem', color: availSparePct <= 10 ? '#f87171' : 'var(--text-dim)' }}
+                            >
+                              • Spare: {availSparePct}%
                             </span>
                           )}
                         </div>

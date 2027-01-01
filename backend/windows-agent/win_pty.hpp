@@ -72,6 +72,87 @@ inline std::string winBase64DecodeStr(const std::string& in) {
   return out;
 }
 
+inline std::wstring findNewestWinGetDir() {
+  std::wstring progFiles = getEnvVar(L"ProgramFiles");
+  if (progFiles.empty()) progFiles = L"C:\\Program Files";
+  std::wstring pattern = progFiles + L"\\WindowsApps\\Microsoft.DesktopAppInstaller_*";
+  WIN32_FIND_DATAW ffd{};
+  HANDLE hFind = FindFirstFileW(pattern.c_str(), &ffd);
+  if (hFind == INVALID_HANDLE_VALUE) return L"";
+  std::wstring bestDir;
+  FILETIME bestTime{};
+  do {
+    if ((ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+    std::wstring cand = progFiles + L"\\WindowsApps\\" + ffd.cFileName;
+    if (!fileExists(cand + L"\\winget.exe")) continue;
+    if (bestDir.empty() || CompareFileTime(&ffd.ftLastWriteTime, &bestTime) > 0) {
+      bestDir = cand;
+      bestTime = ffd.ftLastWriteTime;
+    }
+  } while (FindNextFileW(hFind, &ffd));
+  FindClose(hFind);
+  return bestDir;
+}
+
+inline std::vector<wchar_t> buildEnrichedSystemEnvBlock() {
+  std::vector<std::wstring> extraDirs;
+  std::wstring wgDir = findNewestWinGetDir();
+  if (!wgDir.empty()) extraDirs.push_back(wgDir);
+  std::wstring progFiles = getEnvVar(L"ProgramFiles");
+  if (progFiles.empty()) progFiles = L"C:\\Program Files";
+  std::wstring progData = getEnvVar(L"ProgramData");
+  if (progData.empty()) progData = L"C:\\ProgramData";
+  const std::wstring candidates[] = {
+    progFiles + L"\\PowerShell\\7",
+    progFiles + L"\\Git\\cmd",
+    progData + L"\\chocolatey\\bin"
+  };
+  for (const auto& c : candidates) {
+    DWORD attrs = GetFileAttributesW(c.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+      extraDirs.push_back(c);
+    }
+  }
+  if (extraDirs.empty()) return {};
+
+  LPWCH rawEnv = GetEnvironmentStringsW();
+  if (!rawEnv) return {};
+  std::vector<wchar_t> block;
+  bool foundPath = false;
+  for (const wchar_t* p = rawEnv; *p; p += wcslen(p) + 1) {
+    std::wstring entry(p);
+    if (_wcsnicmp(entry.c_str(), L"Path=", 5) == 0) {
+      foundPath = true;
+      std::wstring val = entry.substr(5);
+      std::wstring valLow = val;
+      for (auto& ch : valLow) ch = static_cast<wchar_t>(towlower(ch));
+      for (const auto& d : extraDirs) {
+        std::wstring dLow = d;
+        for (auto& ch : dLow) ch = static_cast<wchar_t>(towlower(ch));
+        if (valLow.find(dLow) == std::wstring::npos) {
+          if (!val.empty() && val.back() != L';') val.push_back(L';');
+          val += d;
+        }
+      }
+      entry = L"PATH=" + val;
+    }
+    block.insert(block.end(), entry.begin(), entry.end());
+    block.push_back(L'\0');
+  }
+  FreeEnvironmentStringsW(rawEnv);
+  if (!foundPath) {
+    std::wstring pathEntry = L"PATH=";
+    for (size_t i = 0; i < extraDirs.size(); ++i) {
+      if (i > 0) pathEntry.push_back(L';');
+      pathEntry += extraDirs[i];
+    }
+    block.insert(block.end(), pathEntry.begin(), pathEntry.end());
+    block.push_back(L'\0');
+  }
+  block.push_back(L'\0');
+  return block;
+}
+
 struct WinPtySession {
   std::string ptyId;
   WinHttpWsClient* ws = nullptr;
@@ -228,6 +309,9 @@ class WinPtyManager {
     HANDLE hPipeOutWrite = nullptr;
     const wchar_t* cwdPtr = userCwd.empty() ? nullptr : userCwd.c_str();
 
+    std::vector<wchar_t> sysEnvBlock = useUserToken ? std::vector<wchar_t>{} : buildEnrichedSystemEnvBlock();
+    void* pLaunchEnv = useUserToken ? pUserEnv : (sysEnvBlock.empty() ? nullptr : sysEnvBlock.data());
+
     bool conptyOk = false;
     if (fnCreate && fnResize && fnClose) {
       if (CreatePipe(&hPipeInRead, &sess->hPipeInWrite, useUserToken ? &sa : nullptr, 0) &&
@@ -256,12 +340,12 @@ class WinPtyManager {
             cmdMut.push_back(L'\0');
             PROCESS_INFORMATION pi{};
             DWORD cFlags = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED |
-                           (pUserEnv || !useUserToken ? CREATE_UNICODE_ENVIRONMENT : 0);
+                           (pLaunchEnv || !useUserToken ? CREATE_UNICODE_ENVIRONMENT : 0);
             BOOL ok = useUserToken
                 ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
-                                       cFlags, pUserEnv, cwdPtr, &siEx.StartupInfo, &pi)
+                                       cFlags, pLaunchEnv, cwdPtr, &siEx.StartupInfo, &pi)
                 : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, FALSE,
-                                 cFlags, nullptr, nullptr, &siEx.StartupInfo, &pi);
+                                 cFlags, pLaunchEnv, nullptr, &siEx.StartupInfo, &pi);
             if (ok) {
               if (sess->hJob) AssignProcessToJobObject(sess->hJob, pi.hProcess);
               ResumeThread(pi.hThread);
@@ -312,12 +396,12 @@ class WinPtyManager {
           : (L"\"" + psExe + L"\" -NoLogo -NoExit -Command -");
       std::vector<wchar_t> cmdMut(pipeCmdLine.begin(), pipeCmdLine.end());
       cmdMut.push_back(L'\0');
-      DWORD pipeFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (pUserEnv ? CREATE_UNICODE_ENVIRONMENT : 0);
+      DWORD pipeFlags = CREATE_NO_WINDOW | CREATE_SUSPENDED | (pLaunchEnv ? CREATE_UNICODE_ENVIRONMENT : 0);
       BOOL created = useUserToken
           ? CreateProcessAsUserW(hUserTok, nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
-                                 pipeFlags, pUserEnv, cwdPtr, &si, &pi)
+                                 pipeFlags, pLaunchEnv, cwdPtr, &si, &pi)
           : CreateProcessW(nullptr, cmdMut.data(), nullptr, nullptr, TRUE,
-                           CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+                           pipeFlags, pLaunchEnv, nullptr, &si, &pi);
       CloseHandle(hInR);
       CloseHandle(hOutW);
       if (!created) {

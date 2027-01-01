@@ -1706,7 +1706,7 @@ PYMACLAPS`;
 
     const osType = this.getDeviceOs(deviceId);
     if (osType === 'windows') {
-      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output "__VJ_START__"; Get-Process | Sort-Object WorkingSet64 -Descending | Select-Object -First 250 Id, ProcessName, @{N='CpuSec';E={[math]::Round($_.CPU,1)}}, @{N='MemMb';E={[math]::Round($_.WorkingSet64/1MB,1)}}, @{N='Threads';E={$_.Threads.Count}} | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
+      const ps = `$ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; $cores = [Math]::Max(1, [Environment]::ProcessorCount); $t1 = @{}; Get-Process | ForEach-Object { try { if ($_.TotalProcessorTime) { $t1[$_.Id] = $_.TotalProcessorTime.TotalSeconds } } catch {} }; $sw = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds 350; $elapsed = [Math]::Max(0.1, $sw.Elapsed.TotalSeconds); $rows = Get-Process | ForEach-Object { $pct = 0.0; try { if ($t1.ContainsKey($_.Id) -and $_.TotalProcessorTime) { $d = $_.TotalProcessorTime.TotalSeconds - $t1[$_.Id]; if ($d -gt 0) { $pct = [math]::Min(100.0, [math]::Round(($d / ($elapsed * $cores)) * 100.0, 1)) } } } catch {}; [PSCustomObject]@{ Id = [int]$_.Id; ProcessName = [string]$_.ProcessName; CpuPct = $pct; MemMb = [math]::Round($_.WorkingSet64/1MB,1); Threads = [int]$_.Threads.Count } }; Write-Output "__VJ_START__"; ($rows | Sort-Object @{E={$_.CpuPct};Descending=$true}, @{E={$_.MemMb};Descending=$true} | Select-Object -First 250) | ConvertTo-Json -Compress; Write-Output "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, ps, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {
@@ -1718,7 +1718,7 @@ PYMACLAPS`;
               pid: Number(p.Id),
               name: String(p.ProcessName || 'process'),
               user: 'SYSTEM/User',
-              cpu: Number(p.CpuSec || 0),
+              cpu: Number(p.CpuPct || 0),
               memoryMb: Number(p.MemMb || 0),
               threads: Number(p.Threads || 1)
             }));
@@ -1731,7 +1731,7 @@ PYMACLAPS`;
         this.setToolError(deviceId, res.output || 'Endpoint did not respond to live process query.');
       }
     } else {
-      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import subprocess,json; out=subprocess.check_output(["ps","-axo","pid,user,pcpu,rss,comm"],text=True); rows=[]; [rows.append({"pid":int(p[0]),"user":p[1],"cpu":float(p[2]),"memoryMb":round(int(p[3])/1024.0,1),"threads":1,"name":p[4]}) for line in out.splitlines()[1:] for p in [line.split(None,4)] if len(p)==5 and p[0].isdigit()]; rows.sort(key=lambda x:x["memoryMb"],reverse=True); print(json.dumps(rows[:250]))'; else ps -axo pid,user,pcpu,rss,comm | tail -n +2 | head -n 250 | awk '{u=$2; name=$5; for(i=6;i<=NF;i++) name=name" "$i; gsub(/\\\\/,"\\\\\\\\",u); gsub(/"/,"\\\\\"",u); gsub(/\\\\/,"\\\\\\\\",name); gsub(/"/,"\\\\\"",name); printf "%s{\\"pid\\":%s,\\"user\\":\\"%s\\",\\"cpu\\":%s,\\"memoryMb\\":%.1f,\\"threads\\":1,\\"name\\":\\"%s\\"}", (NR>1?",":""), $1, u, $3, $4/1024.0, name}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
+      const cmd = `echo "__VJ_START__"; if command -v python3 >/dev/null 2>&1; then python3 -c 'import os,subprocess,json; cores=max(1,os.cpu_count() or 1); out=subprocess.check_output(["ps","-axo","pid,user,pcpu,rss,comm"],text=True); rows=[]; [rows.append({"pid":int(p[0]),"user":p[1],"cpu":round(min(100.0,float(p[2])/cores),1),"memoryMb":round(int(p[3])/1024.0,1),"threads":1,"name":p[4]}) for line in out.splitlines()[1:] for p in [line.split(None,4)] if len(p)==5 and p[0].isdigit()]; rows.sort(key=lambda x:(x["cpu"],x["memoryMb"]),reverse=True); print(json.dumps(rows[:250]))'; else CORES=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 1); ps -axo pid,user,pcpu,rss,comm | tail -n +2 | head -n 250 | awk -v cores="$CORES" '{if(cores<1) cores=1; u=$2; name=$5; for(i=6;i<=NF;i++) name=name" "$i; gsub(/\\\\/,"\\\\\\\\",u); gsub(/"/,"\\\\\"",u); gsub(/\\\\/,"\\\\\\\\",name); gsub(/"/,"\\\\\"",name); cpu=$3/cores; if(cpu>100) cpu=100; printf "%s{\\"pid\\":%s,\\"user\\":\\"%s\\",\\"cpu\\":%.1f,\\"memoryMb\\":%.1f,\\"threads\\":1,\\"name\\":\\"%s\\"}", (NR>1?",":""), $1, u, cpu, $4/1024.0, name}' | awk 'BEGIN{printf "["} {print} END{print "]"}'; fi; echo "__VJ_END__"`;
       const res = await this.executeCommandOnNode(deviceId, cmd, { runAs: 'system', timeoutMs: 15000 });
       if (res.live && res.exitCode === 0 && res.output) {
         try {

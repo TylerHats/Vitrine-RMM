@@ -270,13 +270,18 @@ export function computeAgentSlotAlignment(params: {
       ? compareSlotSemver(remVer, cleanServerVer) === 0 && (Boolean(srvSha7 && remSha7) ? remSha7 === srvSha7 : true)
       : compareSlotSemver(remVer, cleanServerVer) >= 0;
 
+  const fmt = (ver: string, sha: string | null) =>
+    channel === 'alpha'
+      ? `Alpha${sha && sha !== 'alpha' ? ` @ ${sha}` : ''} (base v${ver})`
+      : `v${ver}${sha ? ` (${sha})` : ''}`;
+
   if (!instVer) {
     return {
       status: matchesServer ? 'update_ready' : 'newer_not_matching_server',
       headline: matchesServer ? 'Agent Bundle Ready to Install' : 'Available Build Behind Server',
       detail: matchesServer
-        ? `GitHub v${remVer}${remSha7 ? ` (${remSha7})` : ''} matches running server v${cleanServerVer} and is ready to install.`
-        : `GitHub offers v${remVer}${remSha7 ? ` (${remSha7})` : ''}, which does not yet match running server v${cleanServerVer}${srvSha7 ? ` (${srvSha7})` : ''}. GitHub Actions may still be running or failed.`,
+        ? `GitHub ${fmt(remVer, remSha7)} matches running server ${fmt(cleanServerVer, srvSha7)} and is ready to install.`
+        : `GitHub offers ${fmt(remVer, remSha7)}, which does not yet match running server ${fmt(cleanServerVer, srvSha7)}. GitHub Actions may still be running or failed.`,
       matchesServer,
       remoteVsInstalled: 'newer',
       canOfferPrimaryUpdate: matchesServer
@@ -318,7 +323,7 @@ export function computeAgentSlotAlignment(params: {
     return {
       status: 'remote_older_than_installed',
       headline: 'GitHub Build Is Older Than Installed Slot',
-      detail: `GitHub offers v${remVer}${remSha7 ? ` (${remSha7})` : ''}, which is older than installed v${instVer}${instSha7 ? ` (${instSha7})` : ''}. Avoid downgrading unless intentional.`,
+      detail: `GitHub offers ${fmt(remVer, remSha7)}, which is older than installed ${fmt(instVer, instSha7)}. Avoid downgrading unless intentional.`,
       matchesServer,
       remoteVsInstalled: 'older',
       canOfferPrimaryUpdate: false
@@ -330,7 +335,7 @@ export function computeAgentSlotAlignment(params: {
       return {
         status: 'update_ready',
         headline: 'Update Ready (Matches Running Server)',
-        detail: `GitHub v${remVer}${remSha7 ? ` (${remSha7})` : ''} is newer than installed v${instVer}${instSha7 ? ` (${instSha7})` : ''} and matches server v${cleanServerVer}${srvSha7 ? ` (${srvSha7})` : ''}.`,
+        detail: `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)} and matches server ${fmt(cleanServerVer, srvSha7)}.`,
         matchesServer: true,
         remoteVsInstalled: 'newer',
         canOfferPrimaryUpdate: true
@@ -339,7 +344,7 @@ export function computeAgentSlotAlignment(params: {
     return {
       status: 'newer_not_matching_server',
       headline: 'Newer Than Installed, Behind Running Server',
-      detail: `GitHub v${remVer}${remSha7 ? ` (${remSha7})` : ''} is newer than installed v${instVer}${instSha7 ? ` (${instSha7})` : ''}, but does not match server v${cleanServerVer}${srvSha7 ? ` (${srvSha7})` : ''} yet. GitHub Actions may still be running or failed.`,
+      detail: `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)}, but does not match server ${fmt(cleanServerVer, srvSha7)} yet. GitHub Actions may still be running or failed.`,
       matchesServer: false,
       remoteVsInstalled: 'newer',
       canOfferPrimaryUpdate: false
@@ -351,7 +356,7 @@ export function computeAgentSlotAlignment(params: {
     return {
       status: 'up_to_date',
       headline: 'Up to Date With Server & GitHub',
-      detail: `Installed v${instVer}${instSha7 ? ` (${instSha7})` : ''} matches both GitHub and running server v${cleanServerVer}${srvSha7 ? ` (${srvSha7})` : ''}.`,
+      detail: `Installed ${fmt(instVer, instSha7)} matches both GitHub and running server ${fmt(cleanServerVer, srvSha7)}.`,
       matchesServer: true,
       remoteVsInstalled,
       canOfferPrimaryUpdate: false
@@ -361,7 +366,7 @@ export function computeAgentSlotAlignment(params: {
   return {
     status: 'installed_behind_server',
     headline: 'Matches GitHub, Behind Running Server',
-    detail: `Installed v${instVer}${instSha7 ? ` (${instSha7})` : ''} matches the latest GitHub bundle, but lags behind running server v${cleanServerVer}${srvSha7 ? ` (${srvSha7})` : ''}. Wait for GitHub Actions to finish or upload a build.`,
+    detail: `Installed ${fmt(instVer, instSha7)} matches the latest GitHub bundle, but lags behind running server ${fmt(cleanServerVer, srvSha7)}. Wait for GitHub Actions to finish or upload a build.`,
     matchesServer: false,
     remoteVsInstalled,
     canOfferPrimaryUpdate: false
@@ -1475,6 +1480,7 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
   deploymentMode: 'docker' | 'bare_metal';
   dockerAgentUpdatesSupported: boolean;
   serverVersion: string;
+  serverChannel: 'stable' | 'alpha';
   serverCommit: string;
   minSupportedAgentVersion: string;
   protocolVersion: number;
@@ -1641,10 +1647,13 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     };
   }
 
+  const settingsCh = (db.prepare('SELECT update_channel FROM settings WHERE id = 1').get() as { update_channel?: string } | undefined)?.update_channel;
+  const serverChannel: 'stable' | 'alpha' = settingsCh === 'alpha' ? 'alpha' : 'stable';
   const result = {
     deploymentMode: (isDocker ? 'docker' : 'bare_metal') as 'docker' | 'bare_metal',
     dockerAgentUpdatesSupported: true,
     serverVersion: APP_VERSION,
+    serverChannel,
     serverCommit,
     minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
     protocolVersion: 3,

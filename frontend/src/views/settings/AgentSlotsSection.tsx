@@ -256,9 +256,17 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
         return;
       }
       if (res.slotsOverview) setOverview(res.slotsOverview);
-      const activeVer = res.slotsOverview?.slots?.[family]?.installedVersion;
+      const updatedSlot = res.slotsOverview?.slots?.[family];
+      const activeVer = updatedSlot?.installedVersion;
+      const isAlphaUpd = updatedSlot?.channel === 'alpha' || updatedSlot?.releaseTag === 'alpha-agents';
+      const activeSha = updatedSlot?.installedCommit?.slice(0, 7);
+      const buildDesc = activeVer
+        ? isAlphaUpd
+          ? `Alpha${activeSha ? ` @ ${activeSha}` : ''} (base v${activeVer})`
+          : `v${activeVer}${activeSha ? ` (${activeSha})` : ''}`
+        : '';
       setNotice(
-        `✓ Updated ${family} agent slot${activeVer ? ` to v${activeVer}` : ''} (${source === 'local' ? 'local build' : 'verified GitHub release'}). Existing endpoints can now receive OTA updates.`
+        `✓ Updated ${family} agent slot${buildDesc ? ` to ${buildDesc}` : ''} (${source === 'local' ? 'local build' : 'verified GitHub release'}). Existing endpoints can now receive OTA updates.`
       );
       onSlotsChanged?.();
     } catch (err: unknown) {
@@ -517,27 +525,53 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                   </div>
 
                   {/* Version metrics */}
+                  {(() => {
+                    const renderBuild = (
+                      version: string | null | undefined,
+                      commit: string | null | undefined,
+                      isAlpha: boolean
+                    ) => {
+                      if (!version) return <span>Missing</span>;
+                      const sha7 = commit && commit !== 'alpha' ? commit.slice(0, 7) : '';
+                      if (isAlpha) {
+                        return (
+                          <>
+                            <span>Alpha{sha7 ? ` @ ${sha7}` : ''}</span>
+                            <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.71rem' }}>
+                              base v{version}
+                            </span>
+                          </>
+                        );
+                      }
+                      return (
+                        <>
+                          <span>v{version}</span>
+                          {sha7 ? (
+                            <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.73rem' }}>
+                              ({sha7})
+                            </span>
+                          ) : null}
+                        </>
+                      );
+                    };
+                    const slotIsAlpha = slot.channel === 'alpha' || slot.releaseTag === 'alpha-agents';
+                    const serverIsAlpha = overview?.serverChannel === 'alpha';
+                    return (
                   <div style={{ fontSize: '0.8rem', display: 'flex', flexDirection: 'column', gap: '0.25rem' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Active Version:</span>
                       <strong>
-                        {slot.installedVersion ? `v${slot.installedVersion}` : 'Missing'}
-                        {slot.installedCommit ? (
-                          <span style={{ color: 'var(--text-dim)', fontWeight: 400, marginLeft: '0.3rem', fontSize: '0.73rem' }}>
-                            ({slot.installedCommit.slice(0, 7)})
-                          </span>
-                        ) : null}
+                        {renderBuild(slot.installedVersion, slot.installedCommit, slotIsAlpha)}
                       </strong>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
                       <span style={{ color: 'var(--text-muted)' }}>Running Server:</span>
                       <span style={{ fontSize: '0.76rem' }}>
-                        <strong>v{overview?.serverVersion || '—'}</strong>
-                        {overview?.serverCommit ? (
-                          <span style={{ color: 'var(--text-dim)', marginLeft: '0.3rem' }}>
-                            ({overview.serverCommit.slice(0, 7)})
-                          </span>
-                        ) : null}
+                        <strong>
+                          {overview?.serverVersion
+                            ? renderBuild(overview.serverVersion, overview.serverCommit, serverIsAlpha)
+                            : '—'}
+                        </strong>
                       </span>
                     </div>
                     <div style={{ display: 'flex', justifyContent: 'space-between' }}>
@@ -556,8 +590,7 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                                       : 'var(--accent-warning)'
                             }}
                           >
-                            v{slot.latestAvailable.version}
-                            {slot.latestAvailable.commit ? ` (${slot.latestAvailable.commit.slice(0, 7)})` : ''}
+                            {renderBuild(slot.latestAvailable.version, slot.latestAvailable.commit, slot.channel === 'alpha')}
                           </strong>
                         ) : (
                           <span style={{ color: 'var(--text-dim)' }}>No published bundle</span>
@@ -571,6 +604,8 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       </div>
                     )}
                   </div>
+                    );
+                  })()}
 
                   {/* 3-Way Alignment Status (Installed vs GitHub vs Running Server) */}
                   {slot.alignment && slot.alignment.status !== 'no_remote_bundle' && (() => {

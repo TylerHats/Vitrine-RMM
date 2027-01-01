@@ -232,14 +232,16 @@ export class SystemUpdaterService {
       if (now - this.lastUpstreamAttemptMs < 120_000) return;
     }
     if (this.upstreamRefreshInFlight) {
-      return this.upstreamRefreshInFlight;
+      await this.upstreamRefreshInFlight;
+      if (!force) return;
     }
     this.lastUpstreamAttemptMs = now;
     this.upstreamRefreshInFlight = (async () => {
       try {
         const headers: Record<string, string> = {
           Accept: 'application/vnd.github+json',
-          'User-Agent': `Vitrine-RMM/${APP_VERSION}`
+          'User-Agent': `Vitrine-RMM/${APP_VERSION}`,
+          ...(force ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {})
         };
 
         const [relRes, comRes, tagRes] = await Promise.allSettled([
@@ -292,8 +294,10 @@ export class SystemUpdaterService {
             this.upstreamSource = 'github_live';
             fetchedOk = true;
           }
-        } else if (!isRunningInDocker()) {
-          // Fallback when GitHub unauthenticated REST API is rate-limited or times out
+        }
+
+        // On bare-metal forced checks (or when GitHub REST API failed/CDN-lagged), verify origin/main directly via git ls-remote
+        if (!isRunningInDocker() && (force || !fetchedOk)) {
           const repoRoot = this.findBareMetalRepoRoot();
           if (repoRoot) {
             try {
@@ -304,16 +308,70 @@ export class SystemUpdaterService {
               });
               const shaMatch = String(stdout || '').trim().match(/^([0-9a-f]{40})\s+/i);
               if (shaMatch) {
-                const short = shaMatch[1].slice(0, 7).toLowerCase();
+                const fullSha = shaMatch[1];
+                const short = fullSha.slice(0, 7).toLowerCase();
                 const lastCached = this.cachedCommits[this.cachedCommits.length - 1]?.sha.slice(0, 7).toLowerCase();
                 if (short !== lastCached) {
-                  this.cachedCommits.push({
-                    sha: short,
-                    date: new Date().toISOString(),
-                    author: 'origin/main',
-                    message: 'Newer commit available on origin/main (detected via git ls-remote)',
-                    schemaVersion: APP_SCHEMA_VERSION
-                  });
+                  let hydrated = false;
+                  try {
+                    const cRes = await safeOutboundFetch(
+                      `https://api.github.com/repos/${GITHUB_REPO}/commits/${fullSha}`,
+                      { headers, timeoutMs: 6000 }
+                    );
+                    if (cRes.ok) {
+                      const c = JSON.parse(cRes.body.toString('utf8')) as any;
+                      this.cachedCommits.push({
+                        sha: short,
+                        date: String(c?.commit?.committer?.date || c?.commit?.author?.date || new Date().toISOString()),
+                        author: String(c?.commit?.author?.name || c?.author?.login || 'origin/main'),
+                        message: String(c?.commit?.message || '').split('\n')[0] || 'Newer commit available on origin/main',
+                        schemaVersion: APP_SCHEMA_VERSION
+                      });
+                      hydrated = true;
+                    }
+                  } catch {}
+                  if (!hydrated) {
+                    try {
+                      await execFileAsync('git', ['fetch', '--quiet', 'origin', 'main'], {
+                        cwd: repoRoot,
+                        encoding: 'utf8',
+                        timeout: 10000
+                      });
+                      const { stdout: logOut } = await execFileAsync(
+                        'git',
+                        ['log', '-n', '30', '--format=%H|%cI|%an|%s', 'origin/main'],
+                        { cwd: repoRoot, encoding: 'utf8', timeout: 6000 }
+                      );
+                      const rows = String(logOut || '')
+                        .trim()
+                        .split('\n')
+                        .filter(Boolean)
+                        .map((line) => {
+                          const [h = '', d = '', a = '', ...mParts] = line.split('|');
+                          return {
+                            sha: h.slice(0, 7),
+                            date: d || new Date().toISOString(),
+                            author: a || 'origin/main',
+                            message: mParts.join('|') || 'Newer commit available on origin/main',
+                            schemaVersion: APP_SCHEMA_VERSION
+                          };
+                        })
+                        .reverse();
+                      if (rows.length > 0) {
+                        this.cachedCommits = rows;
+                        hydrated = true;
+                      }
+                    } catch {}
+                  }
+                  if (!hydrated) {
+                    this.cachedCommits.push({
+                      sha: short,
+                      date: new Date().toISOString(),
+                      author: 'origin/main',
+                      message: 'Newer commit available on origin/main (detected via git ls-remote)',
+                      schemaVersion: APP_SCHEMA_VERSION
+                    });
+                  }
                 }
                 fetchedOk = true;
               }
@@ -386,7 +444,9 @@ export class SystemUpdaterService {
   }
 
   public async getStatusAsync(forceRefresh = false) {
+    if (forceRefresh) this.invalidateStatusCache();
     await this.refreshUpstreamCatalog(forceRefresh);
+    if (forceRefresh) this.invalidateStatusCache();
     return this.getStatus();
   }
 
