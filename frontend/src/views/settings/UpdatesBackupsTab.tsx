@@ -884,6 +884,50 @@ export const UpdatesBackupsTab: React.FC<UpdatesBackupsTabProps> = ({
               )}
             </div>
 
+            {updaterStatus.upstreamError && (() => {
+              const err = updaterStatus.upstreamError;
+              const resetTime =
+                err.resetAt && !Number.isNaN(Date.parse(err.resetAt))
+                  ? new Date(err.resetAt).toLocaleTimeString()
+                  : null;
+              const isRateLimit = err.kind === 'rate_limit';
+              return (
+                <div
+                  style={{
+                    padding: '0.65rem 0.9rem',
+                    borderRadius: '8px',
+                    background: 'rgba(245, 158, 11, 0.12)',
+                    border: '1px solid rgba(245, 158, 11, 0.35)',
+                    fontSize: '0.77rem',
+                    color: 'var(--accent-warning)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: '0.45rem',
+                    lineHeight: 1.4
+                  }}
+                >
+                  <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '2px' }} />
+                  <div>
+                    <strong>{isRateLimit ? 'GitHub API rate limit reached' : 'Unable to refresh GitHub release catalog'}</strong>
+                    <div style={{ marginTop: '0.12rem', opacity: 0.92 }}>
+                      {isRateLimit ? (
+                        <>
+                          {resetTime ? `Resets around ${resetTime}. ` : 'Please wait for the rate-limit window to reset. '}
+                          {!err.authenticated && (
+                            <>
+                              Set <code>VITRINE_GITHUB_TOKEN</code> on the server to increase the limit from 60 to 5,000 req/hr.
+                            </>
+                          )}
+                        </>
+                      ) : (
+                        err.message
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
             {updaterNotice && (
               <div
                 style={{

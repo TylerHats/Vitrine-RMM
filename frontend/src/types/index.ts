@@ -1446,6 +1446,14 @@ export interface AgentSlotStatusView {
   preflight: AgentUpdatePreflight;
 }
 
+export interface GitHubCatalogError {
+  kind: 'rate_limit' | 'network' | 'http_error';
+  message: string;
+  resetAt: string | null;
+  status: number | null;
+  authenticated: boolean;
+}
+
 export interface AgentSlotsOverview {
   deploymentMode: 'docker' | 'bare_metal';
   dockerAgentUpdatesSupported: boolean;
@@ -1453,7 +1461,9 @@ export interface AgentSlotsOverview {
   serverChannel?: 'stable' | 'alpha';
   serverCommit?: string;
   minSupportedAgentVersion: string;
-  upstreamSource: 'github_live' | 'none';
+  upstreamSource: 'github_live' | 'disk_cache' | 'none';
+  catalogFetchedAt?: string | null;
+  catalogError?: GitHubCatalogError | null;
   slots: Record<AgentFamily, AgentSlotStatusView>;
 }
 
@@ -1461,6 +1471,7 @@ export interface UpdaterStatus {
   channel: 'stable' | 'alpha';
   deploymentMode?: 'docker' | 'bare_metal';
   upstreamSource?: string;
+  upstreamError?: GitHubCatalogError | null;
   dockerPullInstructions?: string | null;
   dockerImageRef?: string | null;
   stableMatchesAlpha?: boolean;

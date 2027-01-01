@@ -556,7 +556,7 @@ async function performSingleSafeOutboundRequest(
       (res) => {
         activeRes = res;
         const status = res.statusCode || 0;
-        if (status >= 300 && status < 400) {
+        if (status === 301 || status === 302 || status === 303 || status === 307 || status === 308) {
           const rawLoc = res.headers.location;
           const locStr = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
           res.resume();

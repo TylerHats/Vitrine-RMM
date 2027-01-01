@@ -31,6 +31,7 @@ import {
   getActiveWindowsSigningStampKey,
   getAgentSlotUpdatePreflight
 } from './agentSlots.js';
+import { fetchGitHubJson, type GitHubCatalogError } from './githubClient.js';
 import { invalidateOtaShaCache } from '../agent/checkinProcessor.js';
 
 const execFileAsync = util.promisify(execFile);
@@ -173,6 +174,7 @@ export class SystemUpdaterService {
   private lastUpstreamAttemptMs = 0;
   private upstreamRefreshInFlight: Promise<void> | null = null;
   private upstreamSource: 'github_live' | 'local_git' = 'local_git';
+  private upstreamError: GitHubCatalogError | null = null;
   private operationInProgress = false;
   private memoizedStatus: { fingerprint: string; expiresAt: number; value: any } | null = null;
   private currentProgress: SystemUpdateProgress = {
@@ -240,50 +242,44 @@ export class SystemUpdaterService {
     this.lastUpstreamAttemptMs = now;
     this.upstreamRefreshInFlight = (async () => {
       try {
-        const headers: Record<string, string> = {
-          Accept: 'application/vnd.github+json',
-          'User-Agent': `Vitrine-RMM/${APP_VERSION}`,
-          ...(force ? { 'Cache-Control': 'no-cache', Pragma: 'no-cache' } : {})
-        };
-
-        const [relRes, comRes, tagRes] = await Promise.allSettled([
-          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
-            headers,
-            timeoutMs: 8000
+        const [relRes, comRes, tagRes] = await Promise.all([
+          fetchGitHubJson<any[]>(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=30`, {
+            maxBytes: 1024 * 1024,
+            timeoutMs: 10_000
           }),
-          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
-            headers,
-            timeoutMs: 8000
+          fetchGitHubJson<any[]>(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=30`, {
+            maxBytes: 512 * 1024,
+            timeoutMs: 10_000
           }),
-          safeOutboundFetch(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
-            headers,
-            timeoutMs: 8000
+          fetchGitHubJson<any[]>(`https://api.github.com/repos/${GITHUB_REPO}/tags?per_page=30`, {
+            maxBytes: 512 * 1024,
+            timeoutMs: 10_000
           })
         ]);
 
         let fetchedOk = false;
+        let githubApiOk = false;
+        const firstError: GitHubCatalogError | null =
+          (!relRes.ok && relRes.error) || (!comRes.ok && comRes.error) || (!tagRes.ok && tagRes.error) || null;
         const tagCommitMap = new Map<string, string>();
-        if (tagRes.status === 'fulfilled' && tagRes.value.ok) {
-          try {
-            const tagsJson = JSON.parse(tagRes.value.body.toString('utf8')) as any[];
-            if (Array.isArray(tagsJson)) {
-              for (const t of tagsJson) {
-                const tName = String(t?.name || '').trim();
-                const tSha = String(t?.commit?.sha || '').trim().slice(0, 7).toLowerCase();
-                if (tName && /^[0-9a-f]{7}$/i.test(tSha)) {
-                  tagCommitMap.set(tName, tSha);
-                  tagCommitMap.set(tName.toLowerCase(), tSha);
-                }
-              }
+        if (tagRes.ok && !tagRes.notModified && Array.isArray(tagRes.data)) {
+          for (const t of tagRes.data) {
+            const tName = String(t?.name || '').trim();
+            const tSha = String(t?.commit?.sha || '').trim().slice(0, 7).toLowerCase();
+            if (tName && /^[0-9a-f]{7}$/i.test(tSha)) {
+              tagCommitMap.set(tName, tSha);
+              tagCommitMap.set(tName.toLowerCase(), tSha);
             }
-          } catch {}
+          }
         }
 
-        if (comRes.status === 'fulfilled' && comRes.value.ok) {
-          const comJson = JSON.parse(comRes.value.body.toString('utf8')) as any[];
-          if (Array.isArray(comJson) && comJson.length > 0) {
+        if (comRes.ok) {
+          githubApiOk = true;
+          fetchedOk = true;
+          this.upstreamSource = 'github_live';
+          if (!comRes.notModified && Array.isArray(comRes.data) && comRes.data.length > 0) {
             // GitHub returns newest -> oldest; store chronological oldest -> newest
-            this.cachedCommits = comJson
+            this.cachedCommits = comRes.data
               .slice()
               .reverse()
               .map((c: any) => ({
@@ -293,8 +289,6 @@ export class SystemUpdaterService {
                 message: String(c.commit?.message || '').split('\n')[0],
                 schemaVersion: APP_SCHEMA_VERSION
               }));
-            this.upstreamSource = 'github_live';
-            fetchedOk = true;
           }
         }
 
@@ -316,12 +310,12 @@ export class SystemUpdaterService {
                 if (short !== lastCached) {
                   let hydrated = false;
                   try {
-                    const cRes = await safeOutboundFetch(
+                    const cRes = await fetchGitHubJson<any>(
                       `https://api.github.com/repos/${GITHUB_REPO}/commits/${fullSha}`,
-                      { headers, timeoutMs: 6000 }
+                      { maxBytes: 128 * 1024, timeoutMs: 8000 }
                     );
-                    if (cRes.ok) {
-                      const c = JSON.parse(cRes.body.toString('utf8')) as any;
+                    if (cRes.ok && cRes.data) {
+                      const c = cRes.data;
                       this.cachedCommits.push({
                         sha: short,
                         date: String(c?.commit?.committer?.date || c?.commit?.author?.date || new Date().toISOString()),
@@ -383,10 +377,12 @@ export class SystemUpdaterService {
           }
         }
 
-        if (relRes.status === 'fulfilled' && relRes.value.ok) {
-          const relJson = JSON.parse(relRes.value.body.toString('utf8')) as any[];
-          if (Array.isArray(relJson)) {
-            const stableOnly = relJson.filter((r) => !r.draft && !r.prerelease);
+        if (relRes.ok) {
+          githubApiOk = true;
+          fetchedOk = true;
+          this.upstreamSource = 'github_live';
+          if (!relRes.notModified && Array.isArray(relRes.data)) {
+            const stableOnly = relRes.data.filter((r) => !r.draft && !r.prerelease);
             if (stableOnly.length > 0) {
               this.cachedReleases = stableOnly
                 .map((r: any) => {
@@ -420,10 +416,17 @@ export class SystemUpdaterService {
                   if (cmp !== 0) return cmp;
                   return Date.parse(a.publishedAt) - Date.parse(b.publishedAt);
                 });
-              this.upstreamSource = 'github_live';
-              fetchedOk = true;
             }
           }
+        }
+
+        if (relRes.ok && comRes.ok) {
+          this.upstreamError = null;
+        } else if (firstError) {
+          this.upstreamError = firstError;
+          this.memoizedStatus = null;
+        } else if (githubApiOk) {
+          this.upstreamError = null;
         }
 
         if (fetchedOk) {
@@ -479,6 +482,8 @@ export class SystemUpdaterService {
       settings.update_create_psa_ticket ?? 1,
       this.lastUpstreamFetchMs,
       this.upstreamSource,
+      this.upstreamError?.kind || '',
+      this.upstreamError?.resetAt || '',
       this.cachedCommits.length,
       this.cachedCommits[this.cachedCommits.length - 1]?.sha || '',
       this.cachedReleases.length,
@@ -653,6 +658,7 @@ export class SystemUpdaterService {
       channel,
       deploymentMode,
       upstreamSource: this.upstreamSource,
+      upstreamError: this.upstreamError,
       dockerPullInstructions:
         deploymentMode === 'docker'
           ? channel === 'alpha'

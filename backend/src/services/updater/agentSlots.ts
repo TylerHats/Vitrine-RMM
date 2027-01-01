@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import { APP_INSTALLED_COMMIT, APP_VERSION, DATA_DIR_PATH, db } from '../../db/index.js';
 import { cutAtFirst } from '../../utils/safeTrim.js';
 import { safeOutboundFetch } from '../vault/index.js';
+import { fetchGitHubJson, type GitHubCatalogError } from './githubClient.js';
 
 const execFileAsync = promisify(execFile);
 const __filename = fileURLToPath(import.meta.url);
@@ -401,10 +402,11 @@ async function resolveGitHubCommitCompare(
     return { rel: flipped, changedFiles: invCached.changedFiles };
   }
 
-  const cmp = await fetchJsonSafe(
+  const cmpRes = await fetchGitHubJson(
     `https://api.github.com/repos/${GITHUB_REPO}/compare/${base}...${head}`,
-    256 * 1024
+    { maxBytes: 256 * 1024, timeoutMs: 8000 }
   );
+  const cmp = cmpRes.ok ? cmpRes.data : null;
   let rel: CommitRelation = 'unknown';
   const status = String(cmp?.status || '').toLowerCase();
   if (status === 'ahead') rel = 'newer';
@@ -415,7 +417,9 @@ async function resolveGitHubCommitCompare(
     ? cmp.files.map((f: any) => String(f?.filename || '')).filter(Boolean)
     : null;
 
-  gitCommitCompareCache.set(key, { rel, changedFiles, expiresAt: Date.now() + 30 * 60_000 });
+  if (cmpRes.ok) {
+    gitCommitCompareCache.set(key, { rel, changedFiles, expiresAt: Date.now() + 30 * 60_000 });
+  }
   return { rel, changedFiles };
 }
 
@@ -711,7 +715,8 @@ interface CatalogCacheEntry {
   alpha: Record<AgentFamily, AgentReleaseCandidate | null>;
   mainCommits: MainCommitEntry[];
   fetchedAtMs: number;
-  source: 'github_live' | 'none';
+  source: 'github_live' | 'disk_cache' | 'none';
+  catalogError: GitHubCatalogError | null;
 }
 
 let slotCatalogCache: CatalogCacheEntry | null = null;
@@ -721,6 +726,70 @@ let memoizedSlotsStatus: { fingerprint: string; expiresAt: number; value: any } 
 
 export function invalidateAgentSlotsStatusCache(): void {
   memoizedSlotsStatus = null;
+}
+
+export function resetAgentSlotsCatalogCacheForTesting(): void {
+  slotCatalogCache = null;
+  slotCatalogAttemptMs = 0;
+  slotCatalogInFlight = null;
+  memoizedSlotsStatus = null;
+}
+
+function getPersistedCatalogCachePath(): string {
+  return path.join(getAgentSlotsRootDir(), 'catalog-cache.json');
+}
+
+function loadPersistedCatalogCache(): CatalogCacheEntry | null {
+  try {
+    const cachePath = getPersistedCatalogCachePath();
+    if (!fs.existsSync(cachePath)) return null;
+    if (fs.lstatSync(cachePath).isSymbolicLink()) return null;
+    const raw = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    if (
+      !raw.stable?.windows ||
+      !raw.stable?.linux ||
+      !raw.stable?.macos ||
+      !raw.alpha ||
+      !Array.isArray(raw.mainCommits) ||
+      typeof raw.fetchedAtMs !== 'number' ||
+      raw.fetchedAtMs <= 0
+    ) {
+      return null;
+    }
+    return {
+      stable: raw.stable,
+      alpha: raw.alpha,
+      mainCommits: raw.mainCommits,
+      fetchedAtMs: raw.fetchedAtMs,
+      source: 'disk_cache',
+      catalogError: null
+    };
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedCatalogCache(entry: CatalogCacheEntry): void {
+  try {
+    const dir = getAgentSlotsRootDir();
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const cachePath = getPersistedCatalogCachePath();
+    if (fs.existsSync(cachePath) && fs.lstatSync(cachePath).isSymbolicLink()) {
+      return;
+    }
+    const tmpPath = path.join(dir, `.catalog-cache.tmp.${crypto.randomUUID().slice(0, 8)}`);
+    const payload = JSON.stringify({
+      stable: entry.stable,
+      alpha: entry.alpha,
+      mainCommits: entry.mainCommits,
+      fetchedAtMs: entry.fetchedAtMs
+    });
+    fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+    fs.renameSync(tmpPath, cachePath);
+  } catch {
+    // Best-effort persistence only
+  }
 }
 const MAX_AGENT_BUNDLE_BYTES = 45 * 1024 * 1024;
 const VALID_FAMILIES = new Set<AgentFamily>(['windows', 'linux', 'macos']);
@@ -1124,28 +1193,19 @@ export function parseAgentReleasesCatalog(
   return { stable, alpha };
 }
 
-async function fetchJsonSafe(urlStr: string, maxBytes = 256 * 1024): Promise<any | null> {
-  try {
-    const res = await safeOutboundFetch(urlStr, {
-      method: 'GET',
-      timeoutMs: 6500,
-      maxBytes,
-      maxRedirects: 5,
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'User-Agent': `Vitrine-RMM/${APP_VERSION}`
-      }
-    });
-    if (!res.ok || !res.bodyBuffer) return null;
-    return JSON.parse(res.bodyBuffer.toString('utf8'));
-  } catch {
-    return null;
-  }
-}
-
 export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCacheEntry> {
-  const emptyFallback = (): CatalogCacheEntry =>
-    slotCatalogCache || {
+  if (slotCatalogCache === null) {
+    slotCatalogCache = loadPersistedCatalogCache();
+  }
+
+  const emptyFallback = (err: GitHubCatalogError | null = null): CatalogCacheEntry => {
+    if (slotCatalogCache) {
+      return {
+        ...slotCatalogCache,
+        catalogError: err !== null ? err : slotCatalogCache.catalogError
+      };
+    }
+    return {
       stable: {
         windows: { latestTag: null, latestAvailable: null },
         linux: { latestTag: null, latestAvailable: null },
@@ -1154,15 +1214,29 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
       alpha: { windows: null, linux: null, macos: null },
       mainCommits: [],
       fetchedAtMs: 0,
-      source: 'none'
+      source: 'none',
+      catalogError: err
     };
+  };
 
   const now = Date.now();
   if (!force) {
-    if (slotCatalogCache && now - slotCatalogCache.fetchedAtMs < 15 * 60_000) {
+    if (
+      slotCatalogCache &&
+      slotCatalogCache.source === 'github_live' &&
+      !slotCatalogCache.catalogError &&
+      now - slotCatalogCache.fetchedAtMs < 15 * 60_000
+    ) {
       return slotCatalogCache;
     }
-    if (now - slotCatalogAttemptMs < 120_000) {
+    if (slotCatalogCache?.catalogError?.kind === 'rate_limit' && slotCatalogCache.catalogError.resetAt) {
+      const resetMs = Date.parse(slotCatalogCache.catalogError.resetAt);
+      const capMs = slotCatalogAttemptMs + 15 * 60_000;
+      if (Number.isFinite(resetMs) && now < Math.min(resetMs, capMs)) {
+        return emptyFallback();
+      }
+    }
+    if (slotCatalogAttemptMs > 0 && now - slotCatalogAttemptMs < 120_000) {
       return emptyFallback();
     }
   }
@@ -1173,13 +1247,46 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
   slotCatalogAttemptMs = now;
   slotCatalogInFlight = (async (): Promise<CatalogCacheEntry> => {
     try {
-      const [relJson, commitsJson] = await Promise.all([
-        fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024),
-        fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=100`, 512 * 1024)
+      const [relRes, commitsRes] = await Promise.all([
+        fetchGitHubJson<any[]>(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, {
+          maxBytes: 1024 * 1024,
+          timeoutMs: 10_000
+        }),
+        fetchGitHubJson<any[]>(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=100`, {
+          maxBytes: 512 * 1024,
+          timeoutMs: 10_000
+        })
       ]);
-      if (!Array.isArray(relJson)) {
-        return emptyFallback();
+
+      if (!relRes.ok || !Array.isArray(relRes.data)) {
+        const err: GitHubCatalogError = relRes.error || {
+          kind: 'http_error',
+          message: 'Invalid GitHub releases response',
+          resetAt: null,
+          status: relRes.status,
+          authenticated: relRes.rateLimit.authenticated
+        };
+        if (slotCatalogCache) {
+          slotCatalogCache = { ...slotCatalogCache, catalogError: err };
+        }
+        invalidateAgentSlotsStatusCache();
+        return emptyFallback(err);
       }
+
+      if (relRes.notModified && commitsRes.ok && commitsRes.notModified && slotCatalogCache) {
+        slotCatalogCache = {
+          ...slotCatalogCache,
+          fetchedAtMs: Date.now(),
+          source: 'github_live',
+          catalogError: null
+        };
+        savePersistedCatalogCache(slotCatalogCache);
+        invalidateAgentSlotsStatusCache();
+        return slotCatalogCache;
+      }
+
+      const relJson = relRes.data;
+      const commitsJson = commitsRes.ok ? commitsRes.data : null;
       const mainCommits: MainCommitEntry[] = Array.isArray(commitsJson)
         ? [...commitsJson]
             .reverse()
@@ -1195,7 +1302,8 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
       if (alphaRel && Array.isArray(alphaRel.assets)) {
         const mfUrl = findManifestAssetUrl(alphaRel.assets);
         if (mfUrl) {
-          alphaManifest = await fetchJsonSafe(mfUrl, 64 * 1024);
+          const mfRes = await fetchGitHubJson(mfUrl, { maxBytes: 64 * 1024, timeoutMs: 8000 });
+          if (mfRes.ok) alphaManifest = mfRes.data;
         }
       }
 
@@ -1207,7 +1315,8 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
         const relObj = relJson.find((r) => String(r?.tag_name || '').trim() === avail.releaseTag);
         const mfUrl = relObj && Array.isArray(relObj.assets) ? findManifestAssetUrl(relObj.assets) : null;
         if (mfUrl) {
-          const mf = await fetchJsonSafe(mfUrl, 64 * 1024);
+          const mfRes = await fetchGitHubJson(mfUrl, { maxBytes: 64 * 1024, timeoutMs: 8000 });
+          const mf = mfRes.ok ? mfRes.data : null;
           const minVer = cleanSlotSemver(mf?.families?.[fam]?.minSupportedAgentVersion || mf?.minSupportedAgentVersion);
           if (minVer) avail.minSupportedAgentVersion = minVer;
           if (typeof mf?.families?.[fam]?.commit === 'string' && mf.families[fam].commit.trim()) {
@@ -1220,8 +1329,10 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
         ...parsed,
         mainCommits,
         fetchedAtMs: Date.now(),
-        source: 'github_live'
+        source: 'github_live',
+        catalogError: null
       };
+      savePersistedCatalogCache(slotCatalogCache);
       invalidateAgentSlotsStatusCache();
       return slotCatalogCache;
     } finally {
@@ -1836,7 +1947,9 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
   minSupportedAgentVersion: string;
   protocolVersion: number;
   supportedProtocolVersions: number[];
-  upstreamSource: 'github_live' | 'none';
+  upstreamSource: 'github_live' | 'disk_cache' | 'none';
+  catalogFetchedAt: string | null;
+  catalogError: GitHubCatalogError | null;
   slots: Record<AgentFamily, AgentSlotStatusView>;
 }> {
   const catalog = await refreshAgentSlotsCatalog(forceRefresh);
@@ -1862,6 +1975,8 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     JSON.stringify(channels),
     catalog.fetchedAtMs,
     catalog.source,
+    catalog.catalogError?.kind || '',
+    catalog.catalogError?.resetAt || '',
     slotMetaFp,
     devFp
   ].join('|');
@@ -2033,6 +2148,8 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
     protocolVersion: 3,
     supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
     upstreamSource: catalog.source,
+    catalogFetchedAt: catalog.fetchedAtMs > 0 ? new Date(catalog.fetchedAtMs).toISOString() : null,
+    catalogError: catalog.catalogError || null,
     slots
   };
   memoizedSlotsStatus = { fingerprint: fp, expiresAt: Date.now() + 15_000, value: result };
