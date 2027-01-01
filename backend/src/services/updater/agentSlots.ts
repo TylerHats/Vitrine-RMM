@@ -127,6 +127,7 @@ export interface AgentSlotMetadata {
   minSupportedAgentVersion: string;
   protocolVersion: number;
   installedAt: string;
+  publishedAt?: string | null;
   files: string[];
 }
 
@@ -170,6 +171,7 @@ export interface AgentUpdatePreflightResult {
 export type AgentSlotAlignmentStatus =
   | 'no_remote_bundle'
   | 'remote_older_than_installed'
+  | 'remote_ahead_of_server'
   | 'update_ready'
   | 'newer_not_matching_server'
   | 'installed_behind_server'
@@ -181,6 +183,7 @@ export interface AgentSlotAlignment {
   detail: string;
   matchesServer: boolean;
   remoteVsInstalled: 'newer' | 'same' | 'older' | 'unknown';
+  remoteVsServer?: 'ahead' | 'same' | 'behind' | 'unknown';
   canOfferPrimaryUpdate: boolean;
 }
 
@@ -238,6 +241,107 @@ export function formatLookAheadAlphaVersion(baseVersion: string | null | undefin
   return `v${nextVer}-alpha${sha7 && sha7 !== 'alpha' ? `.${sha7}` : ''}`;
 }
 
+export interface MainCommitEntry {
+  sha7: string;
+  dateMs: number;
+}
+
+export type CommitRelation = 'newer' | 'older' | 'same' | 'unknown';
+
+const gitCommitCompareCache = new Map<string, { rel: CommitRelation; expiresAt: number }>();
+
+function checkGitIsAncestor(repoRoot: string, ancestorSha: string, descendantSha: string): boolean | null {
+  try {
+    execFileSync('git', ['-C', repoRoot, 'merge-base', '--is-ancestor', ancestorSha, descendantSha], {
+      timeout: 1500,
+      stdio: 'ignore'
+    });
+    return true;
+  } catch (err: any) {
+    if (err && typeof err.status === 'number' && err.status === 1) {
+      return false;
+    }
+    return null;
+  }
+}
+
+export function compareCommitsAuthoritative(
+  remoteSha: string | null | undefined,
+  baseSha: string | null | undefined,
+  opts?: {
+    mainCommits?: MainCommitEntry[];
+    repoRoot?: string | null;
+    commitRelations?: Record<string, CommitRelation>;
+  }
+): CommitRelation {
+  const rem = normShortSha(remoteSha);
+  const base = normShortSha(baseSha);
+  if (!rem || !base) return 'unknown';
+  if (rem === base) return 'same';
+
+  // Layer 1: GitHub main commits timeline (oldest -> newest)
+  const list = opts?.mainCommits;
+  if (Array.isArray(list) && list.length > 0) {
+    const remIdx = list.findIndex((c) => c.sha7 === rem);
+    const baseIdx = list.findIndex((c) => c.sha7 === base);
+    if (remIdx >= 0 && baseIdx >= 0) {
+      return remIdx > baseIdx ? 'newer' : remIdx < baseIdx ? 'older' : 'same';
+    }
+  }
+
+  // Layer 2: Pre-resolved GitHub compare cache (key: `${base}..${rem}`)
+  if (opts?.commitRelations) {
+    const direct = opts.commitRelations[`${base}..${rem}`];
+    if (direct && direct !== 'unknown') return direct;
+    const inverse = opts.commitRelations[`${rem}..${base}`];
+    if (inverse === 'newer') return 'older';
+    if (inverse === 'older') return 'newer';
+    if (inverse === 'same') return 'same';
+  }
+
+  // Layer 3: Local git ancestry on bare-metal installs
+  if (opts?.repoRoot) {
+    const baseIsAnc = checkGitIsAncestor(opts.repoRoot, base, rem);
+    if (baseIsAnc === true) return 'newer';
+    const remIsAnc = checkGitIsAncestor(opts.repoRoot, rem, base);
+    if (remIsAnc === true) return 'older';
+  }
+
+  return 'unknown';
+}
+
+async function resolveGitHubCommitRelation(baseSha: string, headSha: string): Promise<CommitRelation> {
+  const base = normShortSha(baseSha);
+  const head = normShortSha(headSha);
+  if (!base || !head) return 'unknown';
+  if (base === head) return 'same';
+
+  const key = `${base}..${head}`;
+  const cached = gitCommitCompareCache.get(key);
+  if (cached && Date.now() < cached.expiresAt) return cached.rel;
+
+  const invKey = `${head}..${base}`;
+  const invCached = gitCommitCompareCache.get(invKey);
+  if (invCached && Date.now() < invCached.expiresAt) {
+    const flipped: CommitRelation =
+      invCached.rel === 'newer' ? 'older' : invCached.rel === 'older' ? 'newer' : invCached.rel;
+    return flipped;
+  }
+
+  const cmp = await fetchJsonSafe(
+    `https://api.github.com/repos/${GITHUB_REPO}/compare/${base}...${head}`,
+    32 * 1024
+  );
+  let rel: CommitRelation = 'unknown';
+  const status = String(cmp?.status || '').toLowerCase();
+  if (status === 'ahead') rel = 'newer';
+  else if (status === 'behind') rel = 'older';
+  else if (status === 'identical') rel = 'same';
+
+  gitCommitCompareCache.set(key, { rel, expiresAt: Date.now() + 30 * 60_000 });
+  return rel;
+}
+
 export function computeAgentSlotAlignment(params: {
   channel: AgentSlotChannel;
   serverVersion: string;
@@ -245,13 +349,30 @@ export function computeAgentSlotAlignment(params: {
   installedVersion: string | null;
   installedCommit: string | null;
   installedAt: string | null;
+  installedPublishedAt?: string | null;
   latestAvailable: AgentReleaseCandidate | null;
+  mainCommits?: MainCommitEntry[];
+  repoRoot?: string | null;
+  commitRelations?: Record<string, CommitRelation>;
 }): AgentSlotAlignment {
-  const { channel, serverVersion, serverCommit, installedVersion, installedCommit, installedAt, latestAvailable } = params;
+  const {
+    channel,
+    serverVersion,
+    serverCommit,
+    installedVersion,
+    installedCommit,
+    installedAt,
+    installedPublishedAt,
+    latestAvailable,
+    mainCommits,
+    repoRoot,
+    commitRelations
+  } = params;
   const cleanServerVer = cleanSlotSemver(serverVersion) || serverVersion;
   const srvSha7 = normShortSha(serverCommit);
   const instVer = cleanSlotSemver(installedVersion);
   const instSha7 = normShortSha(installedCommit);
+  const cmpOpts = { mainCommits, repoRoot, commitRelations };
 
   if (!latestAvailable) {
     const installedMatchesServer =
@@ -266,6 +387,7 @@ export function computeAgentSlotAlignment(params: {
         : `No downloadable agent bundle was found on GitHub for the ${channel} channel yet.`,
       matchesServer: installedMatchesServer,
       remoteVsInstalled: 'unknown',
+      remoteVsServer: 'unknown',
       canOfferPrimaryUpdate: false
     };
   }
@@ -278,21 +400,63 @@ export function computeAgentSlotAlignment(params: {
       ? compareSlotSemver(remVer, cleanServerVer) === 0 && (Boolean(srvSha7 && remSha7) ? remSha7 === srvSha7 : true)
       : compareSlotSemver(remVer, cleanServerVer) >= 0;
 
+  let remoteVsServer: 'ahead' | 'same' | 'behind' | 'unknown' = 'unknown';
+  const srvSemverCmp = compareSlotSemver(remVer, cleanServerVer);
+  if (srvSemverCmp > 0) {
+    remoteVsServer = 'ahead';
+  } else if (srvSemverCmp < 0) {
+    remoteVsServer = 'behind';
+  } else if (channel === 'alpha') {
+    if (remSha7 && srvSha7) {
+      if (remSha7 === srvSha7) {
+        remoteVsServer = 'same';
+      } else {
+        const rel = compareCommitsAuthoritative(remSha7, srvSha7, cmpOpts);
+        remoteVsServer = rel === 'newer' ? 'ahead' : rel === 'older' ? 'behind' : rel === 'same' ? 'same' : 'unknown';
+      }
+    } else {
+      remoteVsServer = 'same';
+    }
+  } else {
+    remoteVsServer = 'same';
+  }
+
   const fmt = (ver: string, sha: string | null) =>
     channel === 'alpha'
       ? formatLookAheadAlphaVersion(ver, sha)
       : `v${ver}${sha ? ` (${sha})` : ''}`;
 
   if (!instVer) {
+    if (matchesServer) {
+      return {
+        status: 'update_ready',
+        headline: 'Agent Bundle Ready to Install',
+        detail: `GitHub ${fmt(remVer, remSha7)} matches running server ${fmt(cleanServerVer, srvSha7)} and is ready to install.`,
+        matchesServer: true,
+        remoteVsInstalled: 'newer',
+        remoteVsServer,
+        canOfferPrimaryUpdate: true
+      };
+    }
+    if (channel === 'alpha' && remoteVsServer === 'ahead') {
+      return {
+        status: 'remote_ahead_of_server',
+        headline: 'Newer Build Available (Update Server First)',
+        detail: `GitHub offers ${fmt(remVer, remSha7)}, which is ahead of running server ${fmt(cleanServerVer, srvSha7)}. Update the Vitrine server first so agents stay aligned with the control plane.`,
+        matchesServer: false,
+        remoteVsInstalled: 'newer',
+        remoteVsServer: 'ahead',
+        canOfferPrimaryUpdate: false
+      };
+    }
     return {
-      status: matchesServer ? 'update_ready' : 'newer_not_matching_server',
-      headline: matchesServer ? 'Agent Bundle Ready to Install' : 'Available Build Behind Server',
-      detail: matchesServer
-        ? `GitHub ${fmt(remVer, remSha7)} matches running server ${fmt(cleanServerVer, srvSha7)} and is ready to install.`
-        : `GitHub offers ${fmt(remVer, remSha7)}, which does not yet match running server ${fmt(cleanServerVer, srvSha7)}. GitHub Actions may still be running or failed.`,
-      matchesServer,
+      status: 'newer_not_matching_server',
+      headline: 'Available Build Behind Server',
+      detail: `GitHub offers ${fmt(remVer, remSha7)}, which does not yet match running server ${fmt(cleanServerVer, srvSha7)}. GitHub Actions may still be running or failed.`,
+      matchesServer: false,
       remoteVsInstalled: 'newer',
-      canOfferPrimaryUpdate: matchesServer
+      remoteVsServer,
+      canOfferPrimaryUpdate: false
     };
   }
 
@@ -308,23 +472,34 @@ export function computeAgentSlotAlignment(params: {
   } else if (semverCmp < 0) {
     remoteVsInstalled = 'older';
   } else if (channel === 'alpha') {
-    if (remSha7 && instSha7 && remSha7 !== instSha7) {
-      if (srvSha7 && remSha7 === srvSha7) {
-        remoteVsInstalled = 'newer';
-      } else if (srvSha7 && instSha7 === srvSha7) {
-        remoteVsInstalled = 'older';
-      } else {
+    if (remSha7 && instSha7 && remSha7 === instSha7) {
+      remoteVsInstalled = 'same';
+    } else if (remSha7 && instSha7 && remSha7 !== instSha7) {
+      // Authoritative commit ordering: mainCommits -> GitHub compare -> local git ancestry
+      remoteVsInstalled = compareCommitsAuthoritative(remSha7, instSha7, cmpOpts);
+
+      // Fallback to bundle build/publish timestamps if commit history unavailable
+      if (remoteVsInstalled === 'unknown') {
         const remTs = Date.parse(latestAvailable.publishedAt || '');
-        const instTs = Date.parse(installedAt || '');
+        const instTs = Date.parse(installedPublishedAt || installedAt || '');
         if (Number.isFinite(remTs) && Number.isFinite(instTs)) {
           remoteVsInstalled = remTs > instTs + 60_000 ? 'newer' : remTs < instTs - 60_000 ? 'older' : 'unknown';
-        } else {
-          remoteVsInstalled = 'unknown';
         }
       }
+
+      // Safe tie-break: ONLY promote remote if it explicitly matches the running server (never blindly mark older!)
+      if (remoteVsInstalled === 'unknown' && srvSha7 && remSha7 === srvSha7 && instSha7 !== srvSha7) {
+        remoteVsInstalled = 'newer';
+      }
     } else if (latestAvailable.commit && latestAvailable.commit !== 'alpha' && installedCommit && latestAvailable.commit !== installedCommit) {
-      remoteVsInstalled = 'newer';
+      remoteVsInstalled = 'unknown';
     }
+  }
+
+  // Transitivity refinement on alpha when slot commit matches running server
+  if (channel === 'alpha' && remoteVsServer === 'unknown' && srvSha7 && instSha7 === srvSha7) {
+    if (remoteVsInstalled === 'newer') remoteVsServer = 'ahead';
+    else if (remoteVsInstalled === 'older') remoteVsServer = 'behind';
   }
 
   if (remoteVsInstalled === 'older') {
@@ -334,6 +509,7 @@ export function computeAgentSlotAlignment(params: {
       detail: `GitHub offers ${fmt(remVer, remSha7)}, which is older than installed ${fmt(instVer, instSha7)}. Avoid downgrading unless intentional.`,
       matchesServer,
       remoteVsInstalled: 'older',
+      remoteVsServer,
       canOfferPrimaryUpdate: false
     };
   }
@@ -346,7 +522,19 @@ export function computeAgentSlotAlignment(params: {
         detail: `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)} and matches server ${fmt(cleanServerVer, srvSha7)}.`,
         matchesServer: true,
         remoteVsInstalled: 'newer',
+        remoteVsServer,
         canOfferPrimaryUpdate: true
+      };
+    }
+    if (channel === 'alpha' && remoteVsServer === 'ahead') {
+      return {
+        status: 'remote_ahead_of_server',
+        headline: 'Newer Build Available (Update Server First)',
+        detail: `GitHub offers ${fmt(remVer, remSha7)}, which is newer than both installed ${fmt(instVer, instSha7)} and running server ${fmt(cleanServerVer, srvSha7)}. Update the Vitrine server first so agents stay aligned with the control plane.`,
+        matchesServer: false,
+        remoteVsInstalled: 'newer',
+        remoteVsServer: 'ahead',
+        canOfferPrimaryUpdate: false
       };
     }
     return {
@@ -355,6 +543,19 @@ export function computeAgentSlotAlignment(params: {
       detail: `GitHub ${fmt(remVer, remSha7)} is newer than installed ${fmt(instVer, instSha7)}, but does not match server ${fmt(cleanServerVer, srvSha7)} yet. GitHub Actions may still be running or failed.`,
       matchesServer: false,
       remoteVsInstalled: 'newer',
+      remoteVsServer,
+      canOfferPrimaryUpdate: false
+    };
+  }
+
+  if (remoteVsInstalled === 'unknown' && channel === 'alpha' && remSha7 && instSha7 && remSha7 !== instSha7) {
+    return {
+      status: 'newer_not_matching_server',
+      headline: 'Different Alpha Build on GitHub',
+      detail: `GitHub offers ${fmt(remVer, remSha7)}, which differs from installed ${fmt(instVer, instSha7)}. Commit order could not be verified offline.`,
+      matchesServer: false,
+      remoteVsInstalled: 'unknown',
+      remoteVsServer,
       canOfferPrimaryUpdate: false
     };
   }
@@ -367,6 +568,7 @@ export function computeAgentSlotAlignment(params: {
       detail: `Installed ${fmt(instVer, instSha7)} matches both GitHub and running server ${fmt(cleanServerVer, srvSha7)}.`,
       matchesServer: true,
       remoteVsInstalled,
+      remoteVsServer,
       canOfferPrimaryUpdate: false
     };
   }
@@ -377,6 +579,7 @@ export function computeAgentSlotAlignment(params: {
     detail: `Installed ${fmt(instVer, instSha7)} matches the latest GitHub bundle, but lags behind running server ${fmt(cleanServerVer, srvSha7)}. Wait for GitHub Actions to finish or upload a build.`,
     matchesServer: false,
     remoteVsInstalled,
+    remoteVsServer,
     canOfferPrimaryUpdate: false
   };
 }
@@ -384,6 +587,7 @@ export function computeAgentSlotAlignment(params: {
 interface CatalogCacheEntry {
   stable: Record<AgentFamily, { latestTag: string | null; latestAvailable: AgentReleaseCandidate | null }>;
   alpha: Record<AgentFamily, AgentReleaseCandidate | null>;
+  mainCommits: MainCommitEntry[];
   fetchedAtMs: number;
   source: 'github_live' | 'none';
 }
@@ -826,6 +1030,7 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
         macos: { latestTag: null, latestAvailable: null }
       },
       alpha: { windows: null, linux: null, macos: null },
+      mainCommits: [],
       fetchedAtMs: 0,
       source: 'none'
     };
@@ -846,10 +1051,22 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
   slotCatalogAttemptMs = now;
   slotCatalogInFlight = (async (): Promise<CatalogCacheEntry> => {
     try {
-      const relJson = await fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024);
+      const [relJson, commitsJson] = await Promise.all([
+        fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=40`, 1024 * 1024),
+        fetchJsonSafe(`https://api.github.com/repos/${GITHUB_REPO}/commits?sha=main&per_page=100`, 512 * 1024)
+      ]);
       if (!Array.isArray(relJson)) {
         return emptyFallback();
       }
+      const mainCommits: MainCommitEntry[] = Array.isArray(commitsJson)
+        ? [...commitsJson]
+            .reverse()
+            .map((c: any) => ({
+              sha7: normShortSha(c?.sha),
+              dateMs: Date.parse(c?.commit?.committer?.date || c?.commit?.author?.date || '') || 0
+            }))
+            .filter((c) => Boolean(c.sha7))
+        : slotCatalogCache?.mainCommits || [];
 
       let alphaManifest: any = null;
       const alphaRel = relJson.find((r) => r && !r.draft && String(r.tag_name || '').trim() === 'alpha-agents');
@@ -879,6 +1096,7 @@ export async function refreshAgentSlotsCatalog(force = false): Promise<CatalogCa
 
       slotCatalogCache = {
         ...parsed,
+        mainCommits,
         fetchedAtMs: Date.now(),
         source: 'github_live'
       };
@@ -1202,6 +1420,7 @@ export async function installAgentSlotFromUpload(
           cleanSlotSemver(opts.minSupportedAgentVersion) || MIN_SUPPORTED_AGENT_VERSION,
         protocolVersion: 3,
         installedAt: new Date().toISOString(),
+        publishedAt: new Date().toISOString(),
         files
       };
       swapStagingIntoActiveSlot(family, stagingDir, meta);
@@ -1329,6 +1548,7 @@ export async function installAgentSlotFromGithub(
         minSupportedAgentVersion: candidate.minSupportedAgentVersion || MIN_SUPPORTED_AGENT_VERSION,
         protocolVersion: 3,
         installedAt: new Date().toISOString(),
+        publishedAt: candidate.publishedAt || new Date().toISOString(),
         files
       };
       swapStagingIntoActiveSlot(family, stagingDir, meta);
@@ -1421,6 +1641,7 @@ export async function compileAgentSlotLocally(
       minSupportedAgentVersion: MIN_SUPPORTED_AGENT_VERSION,
       protocolVersion: 3,
       installedAt: new Date().toISOString(),
+      publishedAt: new Date().toISOString(),
       files
     };
     swapStagingIntoActiveSlot(family, stagingDir, meta);
@@ -1532,9 +1753,10 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
   }
 
   const isDocker = process.env.VITRINE_DOCKER === 'true' || fs.existsSync('/.dockerenv');
-  const hasRepoRoot = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')].some((r) =>
+  const repoRoot = [path.resolve(__dirname, '../../..'), path.resolve(__dirname, '../../../..')].find((r) =>
     fs.existsSync(path.join(r, 'backend', 'windows-agent', 'build.sh'))
-  );
+  ) || null;
+  const hasRepoRoot = Boolean(repoRoot);
 
   const slots = {} as Record<AgentFamily, AgentSlotStatusView>;
   for (const fam of ['windows', 'linux', 'macos'] as AgentFamily[]) {
@@ -1601,18 +1823,24 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
       }
     }
 
-    let updateAvailable = false;
-    if (latestAvailable) {
-      if (!installedVersion) {
-        updateAvailable = true;
-      } else if (channel === 'alpha') {
-        updateAvailable =
-          compareSlotSemver(installedVersion, latestAvailable.version) < 0 ||
-          (Boolean(latestAvailable.commit) &&
-            latestAvailable.commit !== 'alpha' &&
-            installedCommit !== latestAvailable.commit);
-      } else {
-        updateAvailable = compareSlotSemver(installedVersion, latestAvailable.version) < 0;
+    const commitRelations: Record<string, CommitRelation> = {};
+    if (channel === 'alpha' && latestAvailable) {
+      const remSha7 = normShortSha(latestAvailable.commit);
+      const instSha7 = normShortSha(installedCommit);
+      const srvSha7 = normShortSha(serverCommit);
+      const pairsToCheck: Array<[string, string]> = [];
+      if (remSha7 && instSha7 && remSha7 !== instSha7) pairsToCheck.push([instSha7, remSha7]);
+      if (remSha7 && srvSha7 && remSha7 !== srvSha7 && srvSha7 !== instSha7) pairsToCheck.push([srvSha7, remSha7]);
+      for (const [baseSha, headSha] of pairsToCheck) {
+        const localRel = compareCommitsAuthoritative(headSha, baseSha, {
+          mainCommits: catalog.mainCommits,
+          repoRoot: hasRepoRoot ? repoRoot : null
+        });
+        if (localRel === 'unknown') {
+          commitRelations[`${baseSha}..${headSha}`] = await resolveGitHubCommitRelation(baseSha, headSha);
+        } else {
+          commitRelations[`${baseSha}..${headSha}`] = localRel;
+        }
       }
     }
 
@@ -1623,8 +1851,14 @@ export async function getAgentSlotsStatus(forceRefresh = false): Promise<{
       installedVersion,
       installedCommit,
       installedAt,
-      latestAvailable
+      installedPublishedAt: overrideMeta?.publishedAt || null,
+      latestAvailable,
+      mainCommits: catalog.mainCommits,
+      repoRoot: hasRepoRoot ? repoRoot : null,
+      commitRelations
     });
+
+    const updateAvailable = Boolean(latestAvailable) && (!installedVersion || alignment.remoteVsInstalled === 'newer');
 
     const preflight = getAgentSlotUpdatePreflight(fam, {
       targetVersion: latestAvailable?.version || installedVersion || APP_VERSION,

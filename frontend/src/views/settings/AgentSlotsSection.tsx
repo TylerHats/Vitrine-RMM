@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
+  ArrowUpCircle,
   CheckCircle2,
   Clock,
   Cpu,
@@ -39,6 +40,19 @@ interface AgentSlotsSectionProps {
   requestConfirm: RequestConfirmFn;
   requestMfaRetry: RequestMfaRetryFn;
   onSlotsChanged?: () => void;
+}
+
+function formatBuildLabel(version: string | null | undefined, commit: string | null | undefined, isAlpha: boolean): string {
+  if (!version) return 'Not installed';
+  const rawSha = String(commit || '').trim().toLowerCase();
+  const sha7 = /^[0-9a-f]{7,40}$/.test(rawSha) ? rawSha.slice(0, 7) : '';
+  if (isAlpha) {
+    const cleanBase = version.replace(/^v/i, '').split('-')[0].trim();
+    const m = cleanBase.match(/^(\d+)\.(\d+)\.(\d+)/);
+    const nextVer = m ? `${m[1]}.${m[2]}.${Number(m[3]) + 1}` : cleanBase;
+    return `v${nextVer}-alpha${sha7 ? `.${sha7}` : ''}`;
+  }
+  return `v${version}${sha7 ? ` (${sha7})` : ''}`;
 }
 
 const SOURCE_LABELS: Record<AgentSlotStatusView['source'], { text: string; color: string; bg: string; border: string }> = {
@@ -623,27 +637,34 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                     const isDanger = st === 'remote_older_than_installed';
                     const isOk = st === 'up_to_date';
                     const isReady = st === 'update_ready';
+                    const isAhead = st === 'remote_ahead_of_server';
                     const bg = isDanger
                       ? 'rgba(239, 68, 68, 0.14)'
                       : isOk
                         ? 'rgba(16, 185, 129, 0.12)'
                         : isReady
                           ? 'rgba(56, 189, 248, 0.12)'
-                          : 'rgba(245, 158, 11, 0.12)';
+                          : isAhead
+                            ? 'rgba(99, 102, 241, 0.14)'
+                            : 'rgba(245, 158, 11, 0.12)';
                     const border = isDanger
                       ? 'rgba(239, 68, 68, 0.4)'
                       : isOk
                         ? 'rgba(16, 185, 129, 0.35)'
                         : isReady
                           ? 'rgba(56, 189, 248, 0.35)'
-                          : 'rgba(245, 158, 11, 0.35)';
+                          : isAhead
+                            ? 'rgba(99, 102, 241, 0.4)'
+                            : 'rgba(245, 158, 11, 0.35)';
                     const color = isDanger
                       ? 'var(--accent-danger)'
                       : isOk
                         ? 'var(--accent-success)'
                         : isReady
                           ? 'var(--primary)'
-                          : 'var(--accent-warning)';
+                          : isAhead
+                            ? '#a5b4fc'
+                            : 'var(--accent-warning)';
                     return (
                       <div
                         style={{
@@ -661,6 +682,8 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       >
                         {isOk ? (
                           <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
+                        ) : isAhead ? (
+                          <ArrowUpCircle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
                         ) : (
                           <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: '1px' }} />
                         )}
@@ -845,9 +868,14 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       disabled={isBusy || !slot.latestAvailable}
                       onClick={() => {
                         if (!slot.latestAvailable) return;
+                        const targetBuildLabel = formatBuildLabel(
+                          slot.latestAvailable.version,
+                          slot.latestAvailable.commit,
+                          slot.channel === 'alpha'
+                        );
                         runSlotActionWithRiskCheck(
                           slot,
-                          `Update ${slot.label} Slot (v${slot.latestAvailable.version})`,
+                          `Update ${slot.label} Slot (${targetBuildLabel})`,
                           `Download and verify ${slot.label} bundle ${slot.latestAvailable.releaseTag} (${slot.channel}) into persistent server storage.`,
                           slot.preflight.atRiskCount > 0 ? 'Update Slot Anyway' : 'Download & Activate',
                           () => executeSlotUpdate(slot.family, 'github', slot.channel)
@@ -858,13 +886,18 @@ export const AgentSlotsSection: React.FC<AgentSlotsSectionProps> = ({
                       {isBusy
                         ? 'Updating...'
                         : slot.latestAvailable
-                          ? slot.alignment?.status === 'update_ready'
-                            ? `Update to v${slot.latestAvailable.version}`
-                            : slot.alignment?.status === 'remote_older_than_installed'
-                              ? `Install Older v${slot.latestAvailable.version}`
-                              : slot.alignment?.status === 'newer_not_matching_server'
-                                ? `Install Intermediate v${slot.latestAvailable.version}`
-                                : `Re-Sync v${slot.latestAvailable.version}`
+                          ? (() => {
+                              const targetBuildLabel = formatBuildLabel(
+                                slot.latestAvailable.version,
+                                slot.latestAvailable.commit,
+                                slot.channel === 'alpha'
+                              );
+                              if (slot.alignment?.status === 'update_ready') return `Update to ${targetBuildLabel}`;
+                              if (slot.alignment?.status === 'remote_older_than_installed') return `Install Older ${targetBuildLabel}`;
+                              if (slot.alignment?.status === 'remote_ahead_of_server') return `Install Ahead Build (${targetBuildLabel})`;
+                              if (slot.alignment?.status === 'newer_not_matching_server') return `Install Intermediate ${targetBuildLabel}`;
+                              return `Re-Sync ${targetBuildLabel}`;
+                            })()
                           : 'No GitHub Bundle'}
                     </button>
 

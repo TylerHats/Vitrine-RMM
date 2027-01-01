@@ -184,6 +184,89 @@ test('Policy section overrides climb chain, target edits, cloning, and agent slo
       }).status,
       'up_to_date'
     );
+
+    // 6. Authoritative alpha commit ordering (mainCommits timeline oldest -> newest)
+    const timeline = [
+      { sha7: 'aaaaaaa', dateMs: Date.parse('2027-01-01T10:00:00Z') },
+      { sha7: '4bca1cc', dateMs: Date.parse('2027-01-01T12:00:00Z') },
+      { sha7: 'bbbbbbb', dateMs: Date.parse('2027-01-01T14:00:00Z') },
+      { sha7: 'd190bb2', dateMs: Date.parse('2027-01-01T16:00:00Z') }
+    ];
+
+    // Regression: server === installed slot (4bca1cc), GitHub alpha is NEWER (d190bb2) -> MUST be remote_ahead_of_server (NOT downgrade!)
+    const aheadRes = computeAgentSlotAlignment({
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: '4bca1cc12345',
+      installedVersion: '3.7.0',
+      installedCommit: '4bca1cc12345',
+      installedAt: '2027-01-01T12:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: 'd190bb298765', publishedAt: '2027-01-01T16:05:00Z', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: timeline
+    });
+    assert.equal(aheadRes.status, 'remote_ahead_of_server');
+    assert.equal(aheadRes.remoteVsInstalled, 'newer');
+    assert.equal(aheadRes.remoteVsServer, 'ahead');
+    assert.equal(aheadRes.canOfferPrimaryUpdate, false);
+
+    // Genuine alpha downgrade: installed (d190bb2) > remote (4bca1cc) -> remote_older_than_installed
+    const downgradeRes = computeAgentSlotAlignment({
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'd190bb298765',
+      installedVersion: '3.7.0',
+      installedCommit: 'd190bb298765',
+      installedAt: '2027-01-01T16:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: '4bca1cc12345', publishedAt: '2027-01-01T12:05:00Z', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: timeline
+    });
+    assert.equal(downgradeRes.status, 'remote_older_than_installed');
+    assert.equal(downgradeRes.remoteVsInstalled, 'older');
+
+    // Intermediate alpha behind server: installed (aaaaaaa) < remote (bbbbbbb) < server (d190bb2)
+    const interRes = computeAgentSlotAlignment({
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'd190bb298765',
+      installedVersion: '3.7.0',
+      installedCommit: 'aaaaaaa00000',
+      installedAt: '2027-01-01T10:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: 'bbbbbbb11111', publishedAt: '2027-01-01T14:05:00Z', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: timeline
+    });
+    assert.equal(interRes.status, 'newer_not_matching_server');
+    assert.equal(interRes.remoteVsInstalled, 'newer');
+    assert.equal(interRes.remoteVsServer, 'behind');
+
+    // Alpha exact match ready: installed (aaaaaaa) < remote (bbbbbbb) === server (bbbbbbb)
+    const readyRes = computeAgentSlotAlignment({
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: 'bbbbbbb11111',
+      installedVersion: '3.7.0',
+      installedCommit: 'aaaaaaa00000',
+      installedAt: '2027-01-01T10:05:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: 'bbbbbbb11111', publishedAt: '2027-01-01T14:05:00Z', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: timeline
+    });
+    assert.equal(readyRes.status, 'update_ready');
+    assert.equal(readyRes.canOfferPrimaryUpdate, true);
+
+    // Offline timestamp transitivity: installed === server, mainCommits empty, publishedAt > installedPublishedAt
+    const tsAheadRes = computeAgentSlotAlignment({
+      channel: 'alpha',
+      serverVersion: '3.7.0',
+      serverCommit: '4bca1cc12345',
+      installedVersion: '3.7.0',
+      installedCommit: '4bca1cc12345',
+      installedAt: '2027-01-01T12:05:00Z',
+      installedPublishedAt: '2027-01-01T12:00:00Z',
+      latestAvailable: { ...baseCand, version: '3.7.0', commit: 'd190bb298765', publishedAt: '2027-01-01T16:00:00Z', releaseTag: 'alpha-agents', channel: 'alpha' },
+      mainCommits: []
+    });
+    assert.equal(tsAheadRes.status, 'remote_ahead_of_server');
+    assert.equal(tsAheadRes.remoteVsInstalled, 'newer');
+    assert.equal(tsAheadRes.remoteVsServer, 'ahead');
   } finally {
     await app.close();
     try { closeDatabase(); } catch {}

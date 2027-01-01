@@ -1431,6 +1431,7 @@ export interface AgentSlotStatusView {
     status:
       | 'no_remote_bundle'
       | 'remote_older_than_installed'
+      | 'remote_ahead_of_server'
       | 'update_ready'
       | 'newer_not_matching_server'
       | 'installed_behind_server'
@@ -1439,6 +1440,7 @@ export interface AgentSlotStatusView {
     detail: string;
     matchesServer: boolean;
     remoteVsInstalled: 'newer' | 'same' | 'older' | 'unknown';
+    remoteVsServer?: 'ahead' | 'same' | 'behind' | 'unknown';
     canOfferPrimaryUpdate: boolean;
   };
   preflight: AgentUpdatePreflight;
